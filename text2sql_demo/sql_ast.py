@@ -113,6 +113,9 @@ class Statement:
     items: list = field(default_factory=list)
     refs: list = field(default_factory=list)
     limit: object = None
+    # 该语句(含 CTE 体/嵌套子查询)里被 SELECT * / t.* 通配覆盖的真实表(去重保序)。
+    # 供上层做"受限表禁止 SELECT *"校验; 不影响 table_names/column_refs 的返回。
+    star_tables: list = field(default_factory=list)
 
 
 _CLAUSE_KWS = ("FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW")
@@ -185,9 +188,13 @@ def parse_statement(sql, _inherited_ctes=None):
             if not _at(toks, i, "AS") or i + 1 >= len(toks) or toks[i + 1].text != "(":
                 raise SqlParseError("CTE 缺少 AS(...)")
             j = _match_paren(toks, i + 1)
-            sub = parse_statement(toks[i + 2:j])
+            sub = parse_statement(toks[i + 2:j], list(stmt.ctes))
             if sub.kind != "select":
                 raise SqlParseError("CTE 体内不是只读 SELECT")
+            # CTE 体内的 SELECT * 也要上报给外层: 受限表禁止通配投影。
+            for x in sub.star_tables:
+                if x not in stmt.star_tables:
+                    stmt.star_tables.append(x)
             i = j + 1
             if i < len(toks) and toks[i].text == ",":
                 i += 1
@@ -241,7 +248,7 @@ def _parse_select(toks, stmt):
     if len(branches) == 1:
         _parse_branch(branches[0], stmt)
         return
-    tables, refs, first_items, limit = [], [], None, None
+    tables, refs, first_items, limit, stars = [], [], None, None, []
     for br in branches:
         sub = Statement(ctes=list(stmt.ctes))
         _parse_branch(br, sub)
@@ -254,12 +261,18 @@ def _parse_select(toks, stmt):
             if t not in tables:
                 tables.append(t)
         refs.extend(sub.refs)
+        for t in sub.star_tables:
+            if t not in stars:
+                stars.append(t)
         if sub.limit is not None:
             limit = sub.limit
     stmt.tables = tables
     stmt.items = first_items or []
     stmt.refs = _dedup(refs)
     stmt.limit = limit
+    for t in stars:  # 保留 parse_statement 已汇总的 CTE 体内 star
+        if t not in stmt.star_tables:
+            stmt.star_tables.append(t)
 
 
 def _parse_branch(toks, stmt):
@@ -281,6 +294,7 @@ def _parse_branch(toks, stmt):
         stmt.items = list(sub.items)
         stmt.refs = list(sub.refs)
         stmt.limit = sub.limit
+        stmt.star_tables = list(sub.star_tables)
     else:
         raise SqlParseError("集合操作分支不是只读 SELECT/VALUES: " + t.text)
 
@@ -290,10 +304,18 @@ def _parse_select_branch(toks, stmt):
     head = cl.pop("SELECT", [])
     if head and head[0].kind == "keyword" and head[0].up in ("DISTINCT", "ALL"):
         head = head[1:]
-    tables, alias, from_refs = _from(cl.get("FROM", []), stmt.ctes)
+    tables, alias, from_refs, from_stars = _from(cl.get("FROM", []), stmt.ctes)
     stmt.tables = tables
     items = _items(head, alias, stmt.ctes)
     stmt.items = items
+    # SELECT * / t.* 只覆盖本层 FROM 作用域的表; 更深层由子查询自己汇报后并入。
+    for t in from_stars:
+        if t not in stmt.star_tables:
+            stmt.star_tables.append(t)
+    if any(it.star for it in items):
+        for t in tables:
+            if t not in stmt.star_tables:
+                stmt.star_tables.append(t)
     refs = list(from_refs)
     for it in items:
         refs.extend(it.refs)
@@ -304,10 +326,13 @@ def _parse_select_branch(toks, stmt):
     # FROM/ON/JOIN 里的子查询已在 _from 内递归解析并合并, 这里不重复扫描。
     for part in (head, cl.get("WHERE", []), cl.get("HAVING", []),
                  cl.get("GROUP", []), cl.get("ORDER", [])):
-        sub_tables, sub_refs = _collect_subqueries(part, stmt.ctes)
+        sub_tables, sub_refs, sub_stars = _collect_subqueries(part, stmt.ctes)
         for t in sub_tables:
             if t not in stmt.tables:
                 stmt.tables.append(t)
+        for t in sub_stars:
+            if t not in stmt.star_tables:
+                stmt.star_tables.append(t)
         if sub_refs:
             stmt.refs = _dedup(stmt.refs + sub_refs)
     lim = cl.get("LIMIT", [])
@@ -330,11 +355,11 @@ def _qualify_single_table(stmt):
 
 
 def _collect_subqueries(toks, ctes):
-    """递归解析括号内以 SELECT/WITH 开头的子查询, 返回 (tables, refs)。
+    """递归解析括号内以 SELECT/WITH 开头的子查询, 返回 (tables, refs, star_tables)。
 
     整段括号一次跳过, 更深的子查询由 parse_statement 内部继续递归。
     """
-    tables, refs = [], []
+    tables, refs, stars = [], [], []
     cset = {c.lower() for c in ctes}
     i, n = 0, len(toks)
     while i < n:
@@ -351,10 +376,13 @@ def _collect_subqueries(toks, ctes):
                     if x.lower() not in cset and x not in tables:
                         tables.append(x)
                 refs.extend(sub.refs)
+                for x in sub.star_tables:
+                    if x not in stars:
+                        stars.append(x)
                 i = j + 1
                 continue
         i += 1
-    return tables, refs
+    return tables, refs, stars
 
 
 def _items(toks, alias, ctes):
@@ -377,7 +405,10 @@ def _items(toks, alias, ctes):
 
 def _item(seg, alias, ctes):
     text = " ".join(t.text for t in seg)
-    star = any(t.text == "*" for t in seg)
+    # 只有通配投影(* / t.* / db.t.*)才算 star; COUNT(*) 等函数参数里的 * 不是通配列。
+    star = ((len(seg) == 1 and seg[0].text == "*")
+            or (len(seg) >= 3 and len(seg) % 2 == 1 and seg[-1].text == "*"
+                and all(seg[i].text == "." for i in range(1, len(seg), 2))))
     name = ""
     k = len(seg) - 1
     if k >= 0 and seg[k].kind == "ident":
@@ -401,7 +432,7 @@ def _dedup(refs):
 
 
 def _from(toks, ctes):
-    tables, alias, refs = [], {}, []
+    tables, alias, refs, stars = [], {}, [], []
     cset = {c.lower() for c in ctes}
     expect, just_table, derived, i = True, False, False, 0
     while i < len(toks):
@@ -418,6 +449,9 @@ def _from(toks, ctes):
                     if x.lower() not in cset and x not in tables:
                         tables.append(x)
                 refs.extend(sub.refs)
+                for x in sub.star_tables:
+                    if x not in stars:
+                        stars.append(x)
             i = j + 1
             expect, just_table, derived = False, True, True
             continue
@@ -457,7 +491,7 @@ def _from(toks, ctes):
             continue
         just_table, derived = False, False
         i += 1
-    return tables, alias, refs
+    return tables, alias, refs, stars
 
 
 def _refs(toks, alias, ctes):

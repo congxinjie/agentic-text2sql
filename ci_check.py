@@ -19,7 +19,7 @@
     5 secret       密钥泄露防线        全仓库文本文件 grep sk-[A-Za-z0-9]{20,}(排除未入库的 .env.local)
     6 synth-smoke  合成库端到端冒烟     sqlite3 现场建 3 张小表 + 桩 LLM 驱动引擎走完整链路
     7 sse          SSE 接口契约冒烟      用合成库起 demo/server.py, 断言 /api/health 200 与阶段/done 事件
-    8 privacy      受限字段屏蔽断言      合成库 + 注入敏感列: 样例不外发/SQL 直引与别名拦截/结果掩码, 并含负对照
+    8 privacy      受限字段屏蔽断言      合成库 + 注入敏感列: 样例不外发/SQL 直引与别名拦截/受限表禁止 SELECT *(含 CTE)/结果掩码, 并含正负对照
     9 entities     实体识别与校验断言    注入实体词表: 识别与五项校验通过; 四个负对照(错表/错列/假 explicit/漏识别)均变红
     10 sql-ast      SQL 编译器前端断言    词法+语句结构 AST: 金标全可解析; 错表/错列/WITH 后写语句负对照均被拦; UNION 分支/嵌套子查询合并校验; 修复链路补 AST
     11 query-plan   查询计划与索引断言    EXPLAIN QUERY PLAN: 全表扫描/索引搜索/覆盖索引分类 + 引擎接入 + 负对照
@@ -566,7 +566,7 @@ def _get(port: int, path: str, timeout: float = 10.0):
 # ---------------- 调度 ----------------
 
 def check_privacy():
-    """受限字段四层屏蔽: 样例数据 / SQL 直引 / SQL 别名 / 结果列; 并带负对照。"""
+    """受限字段四层屏蔽: 样例数据 / SQL 直引 / SQL 别名 / 结果列; 受限表禁 SELECT *; 正负对照。"""
     mod = get_engine()
     with tempfile.TemporaryDirectory(prefix="ci_privacy_") as tmp:
         db = Path(tmp) / "privacy.db"
@@ -574,7 +574,8 @@ def check_privacy():
         conn.executescript(
             "CREATE TABLE ads_cust_info_d(pty_id TEXT, sor_pty_id TEXT, name TEXT, cust_age INTEGER);"
             "INSERT INTO ads_cust_info_d VALUES('C0001','SOR-SECRET-0001','张***',35);"
-            "INSERT INTO ads_cust_info_d VALUES('C0002','SOR-SECRET-0002','李***',41);")
+            "INSERT INTO ads_cust_info_d VALUES('C0002','SOR-SECRET-0002','李***',41);"
+            "CREATE TABLE safe_t(a TEXT, b INTEGER);")
         conn.commit()
         conn.close()
         secret = "SOR-SECRET-0001"
@@ -607,6 +608,24 @@ def check_privacy():
             agent._validate("SELECT pty_id FROM ads_cust_info_d WHERE name = 'sor_pty_id'")
         except ValueError as e:
             problems.append(f"字符串字面量被误伤: {e}")
+        # (3c) 受限表禁止 SELECT *: 不能靠结果层掩码兜底; CTE 体内的 * 同样拦截
+        for sql, tag in (
+            ("SELECT * FROM ads_cust_info_d", "SELECT *"),
+            ("SELECT ads_cust_info_d.* FROM ads_cust_info_d", "表别名 t.*"),
+            ("WITH x(a,b) AS (SELECT * FROM ads_cust_info_d) SELECT a FROM x", "CTE 内 SELECT *"),
+        ):
+            try:
+                agent._validate(sql)
+                problems.append(f"受限表 {tag} 未被拦截: {sql}")
+            except ValueError as e:
+                if "禁止对包含受限字段的表使用 SELECT *" not in str(e):
+                    problems.append(f"受限表 {tag} 提示语不符: {e}")
+        # (3d) 正对照: 安全表通配、受限表 COUNT(*) 不得误杀
+        for sql in ("SELECT * FROM safe_t", "SELECT COUNT(*) FROM ads_cust_info_d"):
+            try:
+                agent._validate(sql)
+            except ValueError as e:
+                problems.append(f"非通配查询被误伤: {sql} -> {e}")
         # (4) 结果层: SELECT * 时受限列被掩码
         headers, rows, _ = agent._execute("SELECT * FROM ads_cust_info_d")
         idx = headers.index("sor_pty_id")
@@ -623,7 +642,8 @@ def check_privacy():
             for pr in problems:
                 print(f"      {pr}")
             return False, "受限字段屏蔽失败: " + "; ".join(problems)
-    return True, "受限字段四层(样例/SQL直引/SQL别名/结果)屏蔽通过, 负对照有效"
+    return True, ("受限字段四层(样例/SQL直引/SQL别名/结果)屏蔽通过; "
+                  "受限表 SELECT *(含 CTE 内)被拦截, 安全表与 COUNT(*) 正对照不误杀")
 
 
 # ---------------- 9. 实体识别与校验断言(M13) ----------------
@@ -788,6 +808,15 @@ def check_sql_ast():
                 problems.append(f"输出列投影未生效: {_ph} {_pr}")
         except Exception as e:
             problems.append(f"输出列投影异常: {e}")
+        # 前缀列名不得误配: "一级分类" 必须命中同名列, 不能先命中 "一级分类ID"
+        try:
+            _ph2, _pr2 = agent._project_result(
+                ["一级分类ID", "一级分类", "金额"], [("ID-1", "钻石", 100)],
+                {"output_columns": [{"name": "一级分类"}, {"name": "金额"}]})
+            if list(_ph2) != ["一级分类", "金额"] or [tuple(x) for x in _pr2] != [("钻石", 100)]:
+                problems.append(f"前缀列名裁剪误配: {_ph2} {_pr2}")
+        except Exception as e:
+            problems.append(f"前缀列名裁剪异常: {e}")
 
         # UNION/嵌套子查询: 分支与子查询的表列必须合并校验; 修复链路也要过 AST
         db2 = Path(tmp) / "ast.db"

@@ -1310,6 +1310,14 @@ class QueryAgent:
         for t in stmt.tables:
             if t.lower() not in meta:
                 raise ValueError(f"SQL 引用了不存在的表: {t}")
+        if self.sensitive_columns:
+            # 受限表禁止通配投影: SELECT * / t.* 会把受限列带进结果(CTE 体内的 * 也在 stmt 上汇总)。
+            sensitive = set(self.sensitive_columns)
+            for t in stmt.star_tables:
+                if sensitive & set(meta.get(t.lower(), [])):
+                    raise ValueError(
+                        "禁止对包含受限字段的表使用 SELECT *，请显式列出非敏感字段"
+                        f"(表 {t})")
         for tbl, col in stmt.refs:
             if not tbl or col == "*":
                 continue
@@ -1345,6 +1353,33 @@ class QueryAgent:
                     f"只读执行成功: {len(rows)} 行" + ("(已截断)" if truncated else ""))
         return headers, rows, truncated
 
+    @staticmethod
+    def _match_header_index(target: str, headers: list, used: set[int]) -> int | None:
+        """在 headers 中定位 target 列: 精确匹配优先, 全量精确未命中才做子串兜底。
+
+        used 中的下标不参与匹配。子串兜底有多个候选时取长度差最小者(平手取靠前),
+        避免短列名先命中同前缀的更长列名(如 "地区" 误配 "地区ID")。
+        """
+        a = str(target).replace(" ", "").strip()
+        if not a:
+            return None
+        for i, h in enumerate(headers):
+            if i in used:
+                continue
+            if str(h).replace(" ", "").strip() == a:
+                return i
+        best, best_diff = None, None
+        for i, h in enumerate(headers):
+            if i in used:
+                continue
+            b = str(h).replace(" ", "").strip()
+            if not ((len(a) >= 3 and a in b) or (len(b) >= 3 and b in a)):
+                continue
+            diff = abs(len(a) - len(b))
+            if best is None or diff < best_diff:
+                best, best_diff = i, diff
+        return best
+
     def _project_result(self, headers: list, rows: list, plan: dict):
         """输出列契约(结果层): 计划声明列齐全但结果多出列时, 裁剪到声明列(确定性)。"""
         declared = self._declared_cols(plan) if plan else []
@@ -1352,13 +1387,7 @@ class QueryAgent:
             return headers, rows
         idx = []
         for c in declared:
-            k = None
-            for j, h in enumerate(headers):
-                a = str(c).replace(" ", "").strip()
-                b = str(h).replace(" ", "").strip()
-                if a == b or (len(a) >= 3 and a in b) or (len(b) >= 3 and b in a):
-                    k = j
-                    break
+            k = self._match_header_index(c, headers, set(idx))
             if k is None or k in idx:
                 return headers, rows
             idx.append(k)
@@ -1391,14 +1420,8 @@ class QueryAgent:
         name = str(name).replace(" ", "").strip()
         if not name:
             return True
-        for h in headers:
-            h = str(h).replace(" ", "").strip()
-            if name == h:
-                return True
-            # 宽松匹配: 避免"营业部名称 vs 营业部"这类同义列名触发无谓修复
-            if (len(name) >= 3 and name in h) or (len(h) >= 3 and h in name):
-                return True
-        return False
+        # 与结果裁剪共用同一套"精确优先 + 子串兜底"匹配, 避免前缀列名误判已存在。
+        return QueryAgent._match_header_index(name, headers, set()) is not None
 
     def _check_result(self, headers: list, rows: list, truncated: bool,
                       plan: dict | None = None) -> tuple[list[str], list[str]]:
