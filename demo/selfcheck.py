@@ -47,7 +47,8 @@ def allowed_module(name: str) -> bool:
     top = name.split(".")[0]
     if top in sys.stdlib_module_names:
         return True
-    return name in {"demo", "demo.server", "text2sql", "sql_ast", "sql_plan", "schema_rag", "db_adapter", "__main__"}
+    return name in {"demo", "demo.server", "text2sql", "prompts", "sql_guard",
+                    "sql_ast", "sql_plan", "schema_rag", "db_adapter", "__main__"}
 
 
 def extract_domain_tokens(biz: dict) -> set:
@@ -164,8 +165,11 @@ def main():
 
     # 3. 引擎与演示层域词 grep
     tokens = extract_domain_tokens(biz)
-    engine_hits = grep_tokens_in_file(TEXT2SQL, tokens)
-    check("引擎域词 grep 为空", not engine_hits, str(engine_hits) if engine_hits else "无命中")
+    engine_hits = []
+    for _f in (TEXT2SQL, TEXT2SQL.parent / "prompts.py", TEXT2SQL.parent / "sql_guard.py"):
+        engine_hits += grep_tokens_in_file(_f, tokens)
+    check("引擎域词 grep 为空(text2sql/prompts/sql_guard)", not engine_hits,
+          str(engine_hits) if engine_hits else "无命中")
     demo_hits = grep_tokens_in_file(HERE / "server.py", tokens) + \
         grep_tokens_in_file(HERE / "index.html", tokens)
     check("演示层(server.py/index.html)不内嵌业务口径", not demo_hits,

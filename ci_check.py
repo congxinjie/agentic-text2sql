@@ -63,6 +63,8 @@ TEXT2SQL_PY = ROOT / "text2sql_demo" / "text2sql.py"
 SERVER_PY = ROOT / "demo" / "server.py"
 INDEX_HTML = ROOT / "demo" / "index.html"
 RUN_EVAL_PY = ROOT / "benchmark" / "run_eval.py"
+PROMPTS_PY = ROOT / "text2sql_demo" / "prompts.py"
+SQL_GUARD_PY = ROOT / "text2sql_demo" / "sql_guard.py"
 BIZ_JSON = ROOT / "demo" / "enterprise_biz.json"
 
 # 扫描/遍历时跳过的目录与文件(都是运行期产物、二进制或未入库的本地密钥)
@@ -181,7 +183,8 @@ def check_syntax():
 
 # ---------------- 2. 导入与"无第三方包"断言 ----------------
 
-ALLOWED_EXTRA = {"text2sql", "sql_ast", "sql_plan", "schema_rag", "db_adapter", "demo", "demo.server", "__main__"}
+ALLOWED_EXTRA = {"text2sql", "prompts", "sql_guard", "sql_ast", "sql_plan", "schema_rag",
+                 "db_adapter", "demo", "demo.server", "__main__"}
 
 
 def _module_allowed(name: str) -> bool:
@@ -193,15 +196,24 @@ def _module_allowed(name: str) -> bool:
 
 def check_deps():
     before = set(sys.modules)
-    get_engine()          # 引擎
+    eng = get_engine()    # 引擎
     get_server_module()   # 演示层
     added = sorted({n for n in sys.modules if n not in before and not _module_allowed(n)})
     for a in added:
         print(f"      非标准库模块 -> {a}")
-    ok = not added
-    n_local = len({n for n in sys.modules if n.startswith(("demo", "text2sql"))})
-    return ok, (f"加载 text2sql.py + demo/server.py 后新增第三方模块 {len(added)} 个"
-                if added else f"加载引擎与演示层后仅标准库(本地模块 {n_local} 个)")
+    wiring = []
+    if getattr(eng, "PLAN_SYS", None) is not getattr(getattr(eng, "prompts", None), "PLAN_SYS", None):
+        wiring.append("text2sql.PLAN_SYS 不是 prompts.PLAN_SYS 的同源重导出")
+    if getattr(eng, "validate_sql", None) is not getattr(getattr(eng, "sql_guard", None),
+                                                         "validate_sql", None):
+        wiring.append("text2sql.validate_sql 不是 sql_guard.validate_sql 的同源重导出")
+    for w in wiring:
+        print(f"      重导出问题 -> {w}")
+    ok = not added and not wiring
+    n_local = len({n for n in sys.modules if n.startswith(("demo", "text2sql", "prompts", "sql_guard"))})
+    if not ok:
+        return False, f"依赖/重导出断言失败 {len(added) + len(wiring)} 处"
+    return True, f"加载引擎与演示层后仅标准库(本地模块 {n_local} 个); prompts/sql_guard 重导出同源"
 
 
 # ---------------- 3. 引擎解耦断言(无券商域词) ----------------
@@ -258,17 +270,19 @@ def grep_file(path: Path, word_res, label: str):
 
 
 def check_decouple():
-    engine = TEXT2SQL_PY.read_text(encoding="utf-8")
     hits = []
-    # (a) 引擎 vs 固定券商域词表
-    for i, line in enumerate(engine.splitlines(), 1):
-        if DOMAIN_RE.search(line):
-            hits.append(f"text2sql_demo/text2sql.py:{i}: {line.strip()[:120]}")
-    # (b) 引擎 + 演示层 vs 从 enterprise_biz.json 抽出的域词
+    # (a) 引擎(含拆分出的 prompts/sql_guard) vs 固定券商域词表
+    for path in (TEXT2SQL_PY, PROMPTS_PY, SQL_GUARD_PY):
+        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if DOMAIN_RE.search(line):
+                hits.append(f"{rel(path)}:{i}: {line.strip()[:120]}")
+    # (b) 引擎(含拆分模块) + 演示层 vs 从 enterprise_biz.json 抽出的域词
     tokens = extract_biz_tokens()
     if tokens:
         pat = re.compile("|".join(rf"\b{re.escape(t)}\b" for t in sorted(tokens)))
         for path, label in ((TEXT2SQL_PY, "text2sql_demo/text2sql.py"),
+                            (PROMPTS_PY, "text2sql_demo/prompts.py"),
+                            (SQL_GUARD_PY, "text2sql_demo/sql_guard.py"),
                             (SERVER_PY, "demo/server.py"),
                             (INDEX_HTML, "demo/index.html")):
             hits += grep_file(path, pat, label)
