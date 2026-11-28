@@ -1,29 +1,37 @@
 # -*- coding: utf-8 -*-
 """UI 与测试共用的核心(不含 streamlit): 构造 QueryAgent + 单问处理(含追问上下文合并)。
 
-券商库口径从 benchmark/run_eval.py 同源注入(ENTERPRISE_BIZ + SQL_HINTS),
-遵守铁律 2: 券商语义不硬编码进 text2sql.py。
+券商库口径从 demo/enterprise_biz.json 同源注入(与演示层、评测 harness 共用同一份),
+遵守铁律 2: 券商语义不硬编码进 text2sql.py; 应用层也不反向依赖评测目录。
 """
+import json
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "text2sql_demo"))
-sys.path.insert(0, str(ROOT / "benchmark"))
 
 import text2sql  # noqa: E402
-from run_eval import ENTERPRISE_BIZ, SQL_HINTS, SENSITIVE_COLUMNS, ENTITIES  # noqa: E402
 
 DB = str(ROOT / "Agentic智能问数在客户营销场景的应用数据集" / "enterprise.db")
+BIZ_FILE = ROOT / "demo" / "enterprise_biz.json"
 MAX_CLARIFY_ROUNDS = 3
+
+
+def load_biz() -> dict:
+    """读取唯一权威口径配置(demo/enterprise_biz.json)。"""
+    with BIZ_FILE.open(encoding="utf-8") as f:
+        return json.load(f)
 
 
 def build_agent() -> text2sql.QueryAgent:
     """构造企业库 Agent: 库=enterprise.db(只读), 语义=biz_context + sql_hints 注入。"""
+    biz = load_biz()
     return text2sql.QueryAgent(DB, text2sql.load_api_key(), verbose=False,
-                               biz_context=ENTERPRISE_BIZ, sql_hints=SQL_HINTS,
-                               sensitive_columns=SENSITIVE_COLUMNS, entities=ENTITIES)
+                               biz_context=biz["biz_context"], sql_hints=biz["sql_hints"],
+                               sensitive_columns=biz["sensitive_columns"],
+                               entities=biz["entities"])
 
 
 def answer(agent: text2sql.QueryAgent, question: str, pending: dict | None = None,
@@ -36,14 +44,9 @@ def answer(agent: text2sql.QueryAgent, question: str, pending: dict | None = Non
     if pending:
         q = f"{pending['question']}\n[补充信息] {question}"
         rounds = pending["rounds"] + 1
-    elif context and context.get("sql"):
-        q = ("【上一轮问题】" + str(context.get("question") or "") + "\n"
-             + "【上一轮 SQL】" + str(context.get("sql") or "") + "\n"
-             + "【上一轮结论】" + str(context.get("explanation") or "") + "\n"
-             + "【本轮】" + question)
-        rounds = 0
     else:
-        q = question
+        # 统一走引擎的通用拼接; app_core 原有触发条件是"上一轮 SQL 存在"。
+        q = text2sql.format_followup_question(question, context, require_key="sql")
         rounds = 0
     clarify = rounds < MAX_CLARIFY_ROUNDS
     t0 = time.time()

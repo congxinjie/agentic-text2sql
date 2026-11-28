@@ -1207,7 +1207,8 @@ def check_concurrency():
 
 
 def check_ui():
-    """交互层断言: 图表 SVG/CSV 导出生成 + 前端钩子 + Streamlit 图表/下载。"""
+    """交互层断言: 图表/导出/前端钩子 + 应用层解耦 + 口径同源 + followup 拼接。"""
+    mod = get_engine()
     srv = get_server_module()
     problems = []
     svg = srv.make_chart_svg(["等级", "客户数"], [["钻石", 5], ["白金", 3], ["金卡", 8]])
@@ -1244,11 +1245,38 @@ def check_ui():
     for kw in ("bar_chart", "download_button"):
         if kw not in app_src:
             problems.append(f"app.py 缺少: {kw}")
+    # 应用层不再反向依赖评测目录; 口径统一由 demo/enterprise_biz.json 提供
+    app_core_src = (ROOT / "text2sql_demo" / "app_core.py").read_text(encoding="utf-8")
+    for bad in ("run_eval", "benchmark"):
+        if bad in app_core_src:
+            problems.append(f"app_core.py 仍出现对 {bad} 的依赖/引用")
+    q0 = "本轮问题"
+    ctx1 = {"question": "上一问", "sql": "SELECT 1", "explanation": "上一轮结论"}
+    want = ("【上一轮问题】上一问\n【上一轮 SQL】SELECT 1\n"
+            "【上一轮结论】上一轮结论\n【本轮】本轮问题")
+    if mod.format_followup_question(q0, None) != q0:
+        problems.append("format_followup_question(None) 未原样返回")
+    if mod.format_followup_question(q0, ctx1) != want:
+        problems.append("format_followup_question(context) 拼接内容不符")
+    if mod.format_followup_question(q0, {"sql": "SELECT 1"}, require_key="question") != q0:
+        problems.append("format_followup_question 未保持 server 的 question 触发条件")
+    if mod.format_followup_question(q0, {"question": "上一问"}, require_key="sql") != q0:
+        problems.append("format_followup_question 未保持 app_core 的 sql 触发条件")
+    # run_eval 的五份导出必须与唯一权威 JSON 完全相等
+    rv = load_module("run_eval_ci", RUN_EVAL_PY)
+    biz = json.loads(BIZ_JSON.read_text(encoding="utf-8"))
+    for var, key in (("ENTERPRISE_BIZ", "biz_context"), ("SQL_HINTS", "sql_hints"),
+                     ("CALIBER_ASSERTIONS", "caliber_assertions"),
+                     ("SENSITIVE_COLUMNS", "sensitive_columns"), ("ENTITIES", "entities")):
+        if getattr(rv, var) != biz.get(key):
+            problems.append(f"run_eval.{var} 与 enterprise_biz.json[{key}] 不一致")
     if problems:
         for pr in problems:
             print(f"      {pr}")
         return False, f"交互层断言失败 {len(problems)} 处"
-    return True, ("图表 SVG/CSV 导出生成正确(含单列负对照); 前端 fetch+ReadableStream POST 流式、新话题/上下文提示齐备; 服务端 chunked 终止块与访问日志脱敏; Streamlit 钩子齐备")
+    return True, ("图表 SVG/CSV 导出生成正确(含单列负对照); 前端流式/新话题钩子齐备; "
+                  "服务端终止块与日志脱敏; app_core 无评测目录依赖; "
+                  "followup 拼接与触发条件正确; run_eval 五导出与 enterprise_biz.json 同源")
 
 
 def check_db_adapter():

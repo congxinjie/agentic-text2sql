@@ -466,6 +466,27 @@ def run_query(db_path: str, sql: str):
         conn.close()
 
 
+def format_followup_question(question: str, context: dict | None,
+                             require_key: str | None = None) -> str:
+    """把上一轮上下文拼进本轮问题(纯通用机制, 不含任何业务语义)。
+
+    context 为非空 dict 且含 question/sql 之一时, 按固定格式拼接; 否则原样返回。
+    require_key 可指定额外的触发条件(该键必须为真值), 用于保留各调用方原有行为:
+    demo/server.py 传 "question", text2sql_demo/app_core.py 传 "sql"。
+    """
+    if not isinstance(context, dict) or not context:
+        return question
+    if require_key is not None:
+        if not context.get(require_key):
+            return question
+    elif not (context.get("question") or context.get("sql")):
+        return question
+    return ("【上一轮问题】" + str(context.get("question") or "") + "\n"
+            + "【上一轮 SQL】" + str(context.get("sql") or "") + "\n"
+            + "【上一轮结论】" + str(context.get("explanation") or "") + "\n"
+            + "【本轮】" + question)
+
+
 # ================= 数据模型 =================
 @dataclass
 class TraceEntry:

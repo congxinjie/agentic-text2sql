@@ -254,11 +254,8 @@ def make_chart_svg(headers, rows, max_rows=20):
 def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, context=None) -> dict:
     t0 = time.time()
     orig_question = question
-    if context and isinstance(context, dict) and context.get("question"):
-        question = ("【上一轮问题】" + str(context.get("question")) + "\n"
-                    + "【上一轮 SQL】" + str(context.get("sql") or "") + "\n"
-                    + "【上一轮结论】" + str(context.get("explanation") or "") + "\n"
-                    + "【本轮】" + question)
+    # 统一走引擎的通用拼接; server 原有触发条件是"上一轮问题存在"。
+    question = text2sql.format_followup_question(question, context, require_key="question")
     ans = agent.run(question, clarify=clarify, on_stage=on_stage)
     elapsed_s = round(time.time() - t0, 2)
     # M14: Answer.plan 是本线程内的确定结果; last_plan 仅作旧适配器的兜底。

@@ -64,60 +64,16 @@ HEADER_SYNONYMS = {
 }
 # 分级模型策略(M3.5): 全量统一 deepseek-chat —— 空响应实验证明 flash 有随机空返回, 双跑取平均需稳定模型
 MODEL_BY_DIFF = {"simple": "deepseek-chat", "medium": "deepseek-chat", "complex": "deepseek-chat"}
-# M3.7 few-shot 口径示例(关键词触发, 注入 _generate_sql; 券商口径留在评测 harness, 不硬编码进引擎)
-SQL_HINTS = {
-    "持有": "-- 例:\"持有比亚迪超过1000\" = 份额口径: WITH s AS (SELECT pty_id FROM dwd_cust_hold_d h JOIN dim_product d ON h.prdt_id=d.prdt_id WHERE h.data_dt='20260331' AND d.prdt_name LIKE '%比亚迪%' GROUP BY h.pty_id HAVING SUM(h.hold_cnt)>1000) SELECT ... FROM s ...(hold_cnt=份额, 不用 mkt_val 市值)",
-    "增幅": "-- 例:\"总资产增幅\" = 绝对增量(期末-期初): WITH s AS (SELECT pty_id, SUM(nm_tot_aset+fc_pur_aset) a FROM dws_cust_aset_d WHERE data_dt='20260101' GROUP BY pty_id), e AS (SELECT pty_id, SUM(nm_tot_aset+fc_pur_aset) a FROM dws_cust_aset_d WHERE data_dt='20260331' GROUP BY pty_id) SELECT e.pty_id, e.a-COALESCE(s.a,0) AS 增幅 FROM e LEFT JOIN s ON e.pty_id=s.pty_id ORDER BY 增幅 DESC LIMIT 10",
-    "科创": "-- 例:\"科创板\"分类名匹配用 LIKE: prdt_type_name LIKE '%科创%'(不用 = '科创板'); 按 分公司(up_org_name)+营业部名(org_name) 聚合",
-    "盈亏": "-- 例:\"盈亏合计\" = 期末资产-期初资产+资金流出-资金流入: WITH s AS (SELECT pty_id, SUM(nm_tot_aset+fc_pur_aset) a FROM dws_cust_aset_d WHERE data_dt='20260101' GROUP BY pty_id), e AS (SELECT pty_id, SUM(nm_tot_aset+fc_pur_aset) a FROM dws_cust_aset_d WHERE data_dt='20260331' GROUP BY pty_id), f AS (SELECT pty_id, SUM(cash_out+tran_out+assign_out) o, SUM(cash_in+tran_in+assign_in) i FROM dws_cust_fin_d WHERE data_dt BETWEEN '20260101' AND '20260331' GROUP BY pty_id) SELECT ROUND(SUM(COALESCE(e.a,0)-COALESCE(s.a,0)+COALESCE(f.o,0)-COALESCE(f.i,0)),4) AS 盈亏合计 FROM e LEFT JOIN s ON e.pty_id=s.pty_id LEFT JOIN f ON e.pty_id=f.pty_id",
-}
-# M6 口径断言(可配置, 由评测 harness 注入引擎 caliber_assertions; 机制通用, 不针对题号)
-CALIBER_ASSERTIONS = [
-    {
-        "id": "持有超过N用份额",
-        "when": ["持有", "超过"],
-        "must_contain": ["hold_cnt"],
-        "must_not_contain": ["mkt_val"],
-        "desc": "持有某产品超过 N(未注明市值/金额)按份额 SUM(hold_cnt)>N, 不用市值 mkt_val",
-    },
-    {
-        "id": "交易额用买卖金额",
-        "when": ["交易额"],
-        "must_contain": ["buy_amt", "sell_amt"],
-        "must_not_contain": [],
-        "desc": "交易额=buy_amt+sell_amt",
-    },
-    {
-        "id": "交易额超N先按客户聚合",
-        "when": ["交易额", "超过", "按"],
-        "must_contain": ["pty_id", "HAVING"],
-        "must_not_contain": [],
-        "desc": "交易额超过 N 的客户按维度统计: 必须先按 pty_id 聚合并 HAVING 过滤, 再按维度分组",
-    },
-    {
-        "id": "分类名用LIKE",
-        "when": ["科创"],
-        "must_contain": ["LIKE"],
-        "must_not_contain": [],
-        "desc": "科创板等产品/分类名称匹配用 LIKE '%名%', 禁止精确等值",
-    },
-    {
-        "id": "盈亏口径",
-        "when": ["盈亏"],
-        "must_contain": ["nm_tot_aset", "fc_pur_aset",
-                        "cash_out", "tran_out", "assign_out",
-                        "cash_in", "tran_in", "assign_in"],
-        "must_not_contain": [],
-        "desc": "盈亏=期末总资产-期初总资产+资金流出-资金流入; 总资产=nm_tot_aset+fc_pur_aset; 资金流=cash/tran/assign",
-    },
-    {
-        "id": "客群筛选后输出客户数",
-        "output_contract": {
-            "when_any": ["持有", "超过", "以上", "交易过", "交易额", "年龄", "性别", "等级"]
-        },
-        "desc": "客群筛选(客户级阈值条件)后再求指标合计/按维度统计时, 输出列契约应包含客户数列; 触发词由评测侧注入, 引擎不内置",
-    },
-]
+# 业务口径唯一权威源: demo/enterprise_biz.json(演示层 / 应用层 / 评测 harness 同源)。
+# 引擎仍只认注入机制, 不硬编码任何券商语义; 这里只做"读 JSON -> 同名模块级变量"。
+BIZ_FILE = ROOT / "demo" / "enterprise_biz.json"
+with BIZ_FILE.open(encoding="utf-8") as _biz_f:
+    _BIZ = json.load(_biz_f)
+
+# M3.7 few-shot 口径示例(关键词触发, 注入 _generate_sql)
+SQL_HINTS = _BIZ["sql_hints"]
+# M6 口径断言(由评测 harness 注入引擎 caliber_assertions)
+CALIBER_ASSERTIONS = _BIZ["caliber_assertions"]
 
 RULES_CHANGES = [    "R1 口径启发式: expect_tables 全属于单快照/纯维度表时豁免 data_dt 字面量检查(已被 R7 收窄)。",
     "R2 结果比对: 数值以 gold 小数位数为准先四舍五入再比(1e-6 容差兜底); 分组标签规范化(去'岁'/空白)。",
@@ -132,40 +88,10 @@ RULES_CHANGES = [    "R1 口径启发式: expect_tables 全属于单快照/纯�
     "M13 实体识别与校验(**非判定器变更**): 引擎按 harness 注入的词表(ENTITIES)识别「实体」(explicit 问题直指 / implied 计划隐含), 五项程序化校验后才落 Answer.entities; 实体不参与 SQL 组装, 逐题留档在 records[].entities, judge 判定区间与评测口径零改动。",
 ]
 
-# 受限敏感字段(库内真实列名, 由 harness 注入引擎; 引擎只认机制, 不硬编码券商列名)。
-# sor_pty_id 为疑似个人关联标识: 样例数据不外发、SQL 引用被拦截、结果列掩码。
-SENSITIVE_COLUMNS = ["sor_pty_id"]
-
-# M13: 实体词表(注入侧声明"实体名 -> 承载表/关联键/别名"; 引擎只认机制, 不硬编码表名列名)
-ENTITIES = {
-    "客户": {"table": "ads_cust_info_d", "key": "pty_id",
-             "aliases": ["客户", "客户信息", "客户主档", "客户档案", "客户名单"]},
-    "产品": {"table": "dim_product", "key": "prdt_id",
-             "aliases": ["产品", "产品名称", "产品分类", "产品类型", "产品线"]},
-    "营业部": {"table": "dim_branch", "key": "org_id",
-               "aliases": ["营业部", "分支机构", "网点", "营业网点", "所属营业部"]},
-}
-
-# 企业口径语义(隔离在评测脚本内, 不进入 text2sql.py)
-ENTERPRISE_BIZ = """券商客户营销库(2026-Q1 事实 + 客户主档单快照)。
-【表】dim_branch 营业部(org_id/org_name/up_org_id/up_org_name); dim_public 编码字典(code,code_type_id,describe); dim_product 产品(prdt_id/prdt_name/prdt_type_id 二级/prdt_type_name/up_prdt_type_id 一级/up_prdt_type_name); ads_cust_info_d 客户主档(pty_id/org_id/cust_age/prov_name/city_name/cust_lvl_cd/cust_status/cust_type/gender_cd/edu_cd/prof_cd/name 已脱敏); dwd_cust_hold_d 每日持仓(pty_id/prdt_id/sys_source/ccy/hold_cnt 份额/mkt_val 市值); dwd_cust_tran_d 每日买卖(buy_cnt 次数/buy_mnt 数量/buy_amt 金额/buy_rake 佣金/buy_fare 费用, sell_* 同); dws_cust_aset_d 每日资产(nm_tot_aset 普通总资产/nm_bal 普通现金/fc_pur_aset 信用净资产/fc_bal 信用现金); dws_cust_fin_d 每日资金流(cash_in/cash_out/tran_in/tran_out/assign_in/assign_out)。
-【时间口径】客户主档只有 data_dt='20260531' 一个快照; 持仓与资产表 data_dt 覆盖 20260101~20260331(90 天); 交易与资金表覆盖 20260105~20260331(56 个交易日)。2026 年一季度=20260101~20260331。
-【编码解码】客户表码字段 join dim_public: cust_lvl_cd→code_type_id='100'(紫金理财钻石卡/白金卡/金卡/银卡客户等); cust_status→'200'; gender_cd→'500'(5000002 男/5000003 女); edu_cd→'600'(6000003 硕士/6000004 学士等); prof_cd→'700'。dim_public 的 code_type_id='300' 证件、'400' 风险等级在库中无任何表引用, 相关业务问题按不可答处理。
-【产品】一级分类用 up_prdt_type_id(PT040000 股票/PT030000 债券/PT050000 开放式基金/PT070000 理财/PT090000 恒生多金融/PT020000 权证/PT060000 衍生品/PT080000 回购/PT100000 私募/PT110000 贵金属/PT990000 现金类), 二级分类用 prdt_type_id/prdt_type_name(如 科创板/A股/沪港通)。注意 up_prdt_type_id 与 prdt_type_id 存在同名多义(如 PT090000 同时叫恒生多金融产品/OTC产品), 归类以 ID 为准。产品名(prdt_name)用于按名称过滤, 如 比亚迪/招商银行/中国平安。
-【账户与币种】sys_source: nm=普通账户, fc=信用账户; ccy: 0 人民币/1 美元/2 港币。资产表无 sys_source, nm/fc 为并列字段。
-【关键口径(队伍约定)】总资产=nm_tot_aset+fc_pur_aset; 现金资产=nm_bal+fc_bal; 交易额=buy_amt+sell_amt; 交易笔数=buy_cnt+sell_cnt; 交易天数=COUNT(DISTINCT data_dt); 日均=区间合计/区间天数(资产 90 天); 交易量未注明单位一律按金额; 盈亏=(期末总资产-期初总资产)+(资金流出-资金流入), 其中资金流入=cash_in+tran_in+assign_in, 资金流出=cash_out+tran_out+assign_out。
-【列名约定(M6.1 补: 原在引擎里的命名约束, 按解耦要求搬到这里)】指标列用业务原名, 不加"客户/产品/该"等前缀,
-不加"合计/编码/名称"等后缀(仅当队伍口径名本身含"合计"时例外, 如"盈亏合计"); 维度列按问题里的称呼,
-如"营业部""客户等级""一级分类"。
-【易错提醒】客户表只有 20260531 一个日期; 营业部与客户姓名已脱敏; 过滤日期用 data_dt 的 YYYYMMDD 字符串比较; 营业部数=dim_branch 行数 COUNT(*)(一行一网点, 同名营业部是不同网点, 不要 COUNT(DISTINCT org_name))。
-【易混口径(M3.6 固化, 必须遵守)】"持有某产品超过 N"(未注明市值/金额)按份额口径 SUM(hold_cnt)>N, 不用 mkt_val;
-"增幅"默认是绝对增量(期末-期初), 只有题面说"增幅率/增速/涨幅"才用(期末-期初)/期初;
-产品/分类名称匹配一律 LIKE '%名%'(科创板 → prdt_type_name LIKE '%科创%'), 禁止精确等值;
-年龄分桶默认边界(题面未给时): <30 / [30,50) / [50,60) / ≥60;
-营业部统计粒度: 按 分公司(up_org_name)+营业部名称(org_name) 聚合, 同名营业部合并, 不按 org_id 拆分;
-客户等级名称以 dim_public.describe 为准(如 '紫金理财钻石卡客户' 含"客户"后缀), 不得截断;
-产品分类维度(一级/二级)同时输出 ID 与名称两列, 列名用"一级分类ID/一级分类"、"二级分类ID/二级分类"(一级=up_prdt_type_id+up_prdt_type_name, 二级=prdt_type_id+prdt_type_name; 不要用"产品一级分类编码/产品二级分类名称"等冗长列名); 其他编码维度(客户等级/性别/学历/职业等)只输出 dim_public.describe 名称列, 不要额外输出 code/ID 列;
-问"哪个/哪些客户"必须输出客户号 pty_id; 普通/信用账户分组时, 账户列直接输出 sys_source 原值(nm/fc), 不要 CASE WHEN 转成"普通账户/信用账户"中文。"""
+# 受限敏感字段 / M13 实体词表 / 企业口径语义: 全部来自唯一权威源, 不再硬编码。
+SENSITIVE_COLUMNS = _BIZ["sensitive_columns"]
+ENTITIES = _BIZ["entities"]
+ENTERPRISE_BIZ = _BIZ["biz_context"]
 
 
 def norm(v):

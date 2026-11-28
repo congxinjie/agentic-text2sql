@@ -13,7 +13,6 @@
 5. judge 函数体与 HEAD 逐字符一致(git 可用时)
 6. 起本地服务后: /api/health 正常, 首页 HTML 含 9 个展示要素关键词
 """
-import ast
 import importlib.util
 import json
 import os
@@ -90,16 +89,15 @@ def grep_tokens_in_file(path: Path, tokens: set) -> list:
     return [t for t in sorted(tokens) if re.search(rf"\b{re.escape(t)}\b", text)]
 
 
-def extract_run_eval_biz():
-    tree = ast.parse(RUN_EVAL.read_text(encoding="utf-8"))
-    vals = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id in {
-                        "ENTERPRISE_BIZ", "SQL_HINTS", "CALIBER_ASSERTIONS", "SENSITIVE_COLUMNS", "ENTITIES"}:
-                    vals[t.id] = ast.literal_eval(node.value)
-    return vals
+def load_run_eval_config() -> dict:
+    """导入 run_eval(其口径改为动态读 JSON)并取回五个导出变量, 供同源比对。"""
+    spec = importlib.util.spec_from_file_location("run_eval_selfcheck", RUN_EVAL)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["run_eval_selfcheck"] = mod
+    spec.loader.exec_module(mod)
+    return {k: getattr(mod, k) for k in (
+        "ENTERPRISE_BIZ", "SQL_HINTS", "CALIBER_ASSERTIONS",
+        "SENSITIVE_COLUMNS", "ENTITIES")}
 
 
 def free_port() -> int:
@@ -143,16 +141,26 @@ def main():
     check("依赖检查: import demo.server 未引入第三方包", not added,
           str(added) if added else "仅标准库")
 
-    # 2. 口径 JSON 与 run_eval.py 同源一致
+    # 2. 口径 JSON 唯一权威源: run_eval 动态读取, 且五导出变量与 JSON 完全相等
     biz = json.loads(BIZ_JSON.read_text(encoding="utf-8"))
-    src = extract_run_eval_biz()
+    rv_src = RUN_EVAL.read_text(encoding="utf-8")
+    no_literals = (
+        "enterprise_biz.json" in rv_src
+        and 'ENTERPRISE_BIZ = """' not in rv_src
+        and "SQL_HINTS = {" not in rv_src
+        and "CALIBER_ASSERTIONS = [" not in rv_src
+        and 'SENSITIVE_COLUMNS = ["sor_pty_id"]' not in rv_src
+        and "ENTITIES = {" not in rv_src)
+    src = load_run_eval_config()
     same = (biz.get("biz_context") == src["ENTERPRISE_BIZ"]
             and biz.get("sql_hints") == src["SQL_HINTS"]
             and biz.get("caliber_assertions") == src["CALIBER_ASSERTIONS"]
             and biz.get("sensitive_columns") == src["SENSITIVE_COLUMNS"]
             and biz.get("entities") == src["ENTITIES"])
-    check("口径同源: enterprise_biz.json == run_eval.py 五常量", same,
-          "" if same else "JSON 与 run_eval.py 不一致")
+    check("口径同源: run_eval 动态读 enterprise_biz.json(无硬编码) 且五导出与 JSON 相等",
+          no_literals and same,
+          "" if (no_literals and same) else
+          ("run_eval.py 仍硬编码口径字面量" if not no_literals else "导出变量与 JSON 不一致"))
 
     # 3. 引擎与演示层域词 grep
     tokens = extract_domain_tokens(biz)
