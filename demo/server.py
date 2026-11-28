@@ -30,9 +30,12 @@
 
 接口:
 - GET /api/ask?q=...&clarify=false 与 POST /api/ask: 一次性返回完整结果(既有行为, 未变)。
-- GET /api/ask/stream?q=...&clarify=false (M10): text/event-stream 流式返回, 引擎每进入/结束
-  一个阶段就推一条 data: {...}(只含阶段名/状态/序号/时间戳/耗时, 不含 SQL 片段与数据行),
-  最后推一条 {"type":"done","result":{...}}, 其 result 与 /api/ask 的响应逐字段相同。
+- POST /api/ask/stream (推荐): JSON body {question, clarify, context}, text/event-stream 流式返回;
+  问题正文与上下文走请求体, 不出现在 URL/访问日志里。
+- GET /api/ask/stream?q=...&clarify=false (兼容旧调用): 同上, 但问题在 URL 中, 仅保留兼容。
+  引擎每进入/结束一个阶段就推一条 data: {...}(只含阶段名/状态/序号/时间戳/耗时, 不含 SQL 片段
+  与数据行), 最后推一条 {"type":"done","result":{...}}, 其 result 与 /api/ask 的响应逐字段相同;
+  流结束发送标准 chunked 终止块 b"0\r\n\r\n"。
 """
 import argparse
 import importlib.util
@@ -349,7 +352,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
-        self.send_header("Connection", "keep-alive")
+        # 一问一条流: 以 chunked 终止块收尾后关闭连接, 不保持 keep-alive 等下一个请求。
+        self.send_header("Connection", "close")
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
@@ -387,7 +391,14 @@ class Handler(BaseHTTPRequestHandler):
                                            "error": f"{type(e).__name__}: {e}"}})
             except Exception:
                 pass
-        # 不写 chunked 终止符: 连接留给前端收到 done 后 close(), 避免 EventSource 自动重连触发二次问答
+        finally:
+            # 标准 HTTP chunked 终止块: 让 fetch/ReadableStream 明确读到流结束并释放连接。
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass  # 客户端已断开: 无需再收尾
+            self.close_connection = True
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -423,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path != "/api/ask":
+        if parsed.path not in ("/api/ask", "/api/ask/stream"):
             return self._send_json({"ok": False, "error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -437,10 +448,25 @@ class Handler(BaseHTTPRequestHandler):
             context = data.get("context") if isinstance(data.get("context"), dict) else None
         except (ValueError, UnicodeDecodeError) as e:
             return self._send_json({"ok": False, "error": f"请求解析失败: {e}"}, 400)
+        if parsed.path == "/api/ask/stream":
+            # 前端主路径: 问题正文/上下文走 JSON body, 不进 URL, 也就不会落到访问日志。
+            return self._ask_stream(question, clarify, context)
         return self._send_json(self._ask(question, clarify, context))
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[demo] " + fmt % args + "\n")
+        """只输出请求路径(去掉 ?query)与状态码。
+
+        默认实现会打印完整 requestline(含 ?q=...&context=...), 会把用户问题与上一轮
+        上下文写进 stderr; 这里一律剥离 query, 状态码从参数里取。
+        """
+        path = urlparse(self.path).path or "-"
+        status = "-"
+        for a in args:
+            s = str(a)
+            if len(s) == 3 and s.isdigit():
+                status = s
+                break
+        sys.stderr.write(f"[demo] {path} {status}\n")
 
 
 def main(argv=None):

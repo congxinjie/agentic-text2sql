@@ -18,14 +18,14 @@
     4 judge        判定器冻结断言      run_eval.py 的 judge→pct 区间 sha256 必须等于冻结常量
     5 secret       密钥泄露防线        全仓库文本文件 grep sk-[A-Za-z0-9]{20,}(排除未入库的 .env.local)
     6 synth-smoke  合成库端到端冒烟     sqlite3 现场建 3 张小表 + 桩 LLM 驱动引擎走完整链路
-    7 sse          SSE 接口契约冒烟      用合成库起 demo/server.py, 断言 /api/health 200 与阶段/done 事件
+    7 sse          SSE 接口契约冒烟      用合成库起 demo/server.py, 断言 /api/health 200、GET/POST 流式阶段与 done 事件、chunked 终止块
     8 privacy      受限字段屏蔽断言      合成库 + 注入敏感列: 样例不外发/SQL 直引与别名拦截/受限表禁止 SELECT *(含 CTE)/结果掩码, 并含正负对照
     9 entities     实体识别与校验断言    注入实体词表: 识别与五项校验通过; 四个负对照(错表/错列/假 explicit/漏识别)均变红
     10 sql-ast      SQL 编译器前端断言    词法+语句结构 AST: 金标全可解析; 错表/错列/WITH 后写语句负对照均被拦; UNION 分支/嵌套子查询合并校验; 修复链路补 AST
     11 query-plan   查询计划与索引断言    EXPLAIN QUERY PLAN: 全表扫描/索引搜索/覆盖索引分类 + 引擎接入 + 负对照
     12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词
     13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
-    14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端钩子 + Streamlit 图表/下载
+    14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端 POST 流式/新话题钩子 + 访问日志脱敏 + Streamlit 图表/下载
     15 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)
 
 为什么这些能进 CI: 它们都不需要 enterprise.db(大表不入库)、不需要 API 密钥、不需要联网。
@@ -528,6 +528,59 @@ def check_sse():
                     done = ev
                     break
             conn.close()
+
+            # POST 流式(前端主路径): 问题/上下文在 JSON body, 不进 URL; 必须以 chunked 终止块干净收尾
+            payload = {"question": SMOKE_QUESTION, "clarify": False,
+                       "context": {"question": "上一轮问题", "sql": "SELECT 1",
+                                   "explanation": "上一轮结论"}}
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            post_stages, post_done = [], None
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                conn2.request("POST", "/api/ask/stream", body=raw,
+                              headers={"Content-Type": "application/json",
+                                       "Content-Length": str(len(raw))})
+                resp2 = conn2.getresponse()
+                print(f"      POST /api/ask/stream -> HTTP {resp2.status} "
+                      f"Content-Type={resp2.getheader('Content-Type')}")
+                if resp2.status != 200:
+                    problems.append(f"POST /api/ask/stream 返回 {resp2.status}")
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    line = resp2.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", "replace").strip()
+                    if not text.startswith("data:"):
+                        continue
+                    try:
+                        ev2 = json.loads(text[5:].strip())
+                    except ValueError:
+                        continue
+                    if ev2.get("type") == "stage":
+                        post_stages.append(ev2.get("stage"))
+                    elif ev2.get("type") == "done":
+                        post_done = ev2
+                        break
+                # 终止块断言: done 之后剩余响应应立即读到 EOF(b"") 而不是挂到超时
+                tail = resp2.read()
+                if tail.strip(b"\r\n") != b"":
+                    problems.append(f"POST 流式终止块后仍有残留: {tail[:40]!r}")
+            except Exception as e:
+                problems.append(f"POST 流式异常: {type(e).__name__}: {e}")
+            finally:
+                conn2.close()
+            if len(post_stages) < 3:
+                problems.append(f"POST 阶段事件不足 3 条(实际 {len(post_stages)})")
+            if post_done is None:
+                problems.append("POST 未收到 done 事件")
+            else:
+                pres = post_done.get("result") or {}
+                print(f"      POST done: sql={pres.get('sql')} rows={pres.get('rows')}")
+                if not (pres.get("sql") or "").strip():
+                    problems.append("POST done.result.sql 为空")
+                if list(pres.get("rows") or []) != [[2]]:
+                    problems.append(f"POST done.result.rows 不符: {pres.get('rows')!r}")
         finally:
             server.shutdown()
             server.server_close()
@@ -549,7 +602,8 @@ def check_sse():
         for p in problems:
             print(f"      SSE 问题 -> {p}")
         ok = not problems
-    return ok, ("合成库起服务: /api/health 200, SSE 有阶段事件与 done 事件(与 POST /api/ask 同源字段)"
+    return ok, ("合成库起服务: /api/health 200; GET(兼容旧调用)与 POST(前端主路径)流式均有阶段/done 事件, "
+                "且都以 chunked 终止块收尾"
                 if ok else f"SSE 契约失败 {len(problems)} 处")
 
 
@@ -1050,13 +1104,25 @@ def check_ui():
     if (chr(34) + "x,y" + chr(34)) not in csv_text or (chr(34) + "q,z" + chr(34)) not in csv_text:
         problems.append("make_csv 转义失败")
     html = INDEX_HTML.read_text(encoding="utf-8")
-    for kw in ("chartWrap", "csvLink", "chart_svg", "csv_url", "lastContext", "context="):
+    for kw in ("chartWrap", "csvLink", "chart_svg", "csv_url", "lastContext",
+               "getReader(", "ReadableStream", "newTopicBtn",
+               'fetch("/api/ask/stream"', "新话题"):
         if kw not in html:
             problems.append(f"index.html 缺少交互钩子: {kw}")
+    m_dom = DOMAIN_RE.search(html)
+    if m_dom:
+        problems.append(f"index.html 含券商域词: {m_dom.group(0)}")
     srv_src = SERVER_PY.read_text(encoding="utf-8")
-    for kw in ("make_chart_svg", "make_csv", "csv_url", "context"):
+    for kw in ("make_chart_svg", "make_csv", "csv_url", "context", "/api/ask/stream"):
         if kw not in srv_src:
             problems.append(f"server.py 缺少: {kw}")
+    if 'b"0\\r\\n\\r\\n"' not in srv_src:
+        problems.append("server.py 未发送 chunked 终止块 b\"0\\r\\n\\r\\n\"")
+    mlog = re.search(r"def log_message\(self, fmt, \*args\):(.*?)(?=\n    def |\nclass |\Z)",
+                     srv_src, re.S)
+    log_body = mlog.group(1) if mlog else ""
+    if "urlparse(self.path).path" not in log_body or "fmt % args" in log_body:
+        problems.append("server.py log_message 未改为只记录 path(不含 query)")
     app_src = (ROOT / "text2sql_demo" / "app.py").read_text(encoding="utf-8")
     for kw in ("bar_chart", "download_button"):
         if kw not in app_src:
@@ -1065,7 +1131,7 @@ def check_ui():
         for pr in problems:
             print(f"      {pr}")
         return False, f"交互层断言失败 {len(problems)} 处"
-    return True, "图表 SVG/CSV 导出生成正确(含单列负对照); 前端/服务端/Streamlit 钩子齐备"
+    return True, ("图表 SVG/CSV 导出生成正确(含单列负对照); 前端 fetch+ReadableStream POST 流式、新话题/上下文提示齐备; 服务端 chunked 终止块与访问日志脱敏; Streamlit 钩子齐备")
 
 
 def check_db_adapter():

@@ -16,6 +16,8 @@
   .ask input { flex:1 1 320px; border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-size:15px; }
   .ask button { background:var(--brand); color:#fff; border:none; border-radius:8px; padding:10px 18px; font-size:15px; cursor:pointer; }
   .ask button:disabled { opacity:.55; cursor:wait; }
+  .ask button.ghost { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; }
+  .ask button.ghost:hover { background:#e0e6ff; }
   .chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
   .chips button { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:999px; padding:5px 12px; font-size:13px; cursor:pointer; }
   #status { margin:12px 4px; color:var(--sub); font-size:14px; }
@@ -62,11 +64,12 @@
 </header>
 <main>
   <section class="ask">
-    <input id="q" type="text" placeholder="输入你的取数问题, 例如: 各客户等级分别有多少客户?" autocomplete="off">
+    <input id="q" type="text" placeholder="输入你的取数问题, 例如: 华东地区有多少客户?" autocomplete="off">
     <button id="askBtn">提问</button>
+    <button id="newTopicBtn" class="ghost" title="清空上一轮上下文, 下一问按新话题处理">新话题</button>
     <div class="chips" style="width:100%">
       <button data-q="华东地区有多少客户?">华东地区有多少客户?</button>
-      <button data-q="2025 年哪个月交易金额最高?">2025 年哪个月交易金额最高?</button>
+      <button data-q="2025 年哪个月销售额最高?">2025 年哪个月销售额最高?</button>
       <button data-q="今天天气怎么样?适合买基金吗?">今天天气怎么样?</button>
     </div>
   </section>
@@ -189,7 +192,8 @@ function renderTable(headers, rows, truncated) {
 function render(data) {
   result.classList.remove("hidden");
   const elapsed = data.elapsed_s != null ? `耗时 ${data.elapsed_s}s · 模型 ${esc(data.model || "-")} · 只读库` : "";
-  $("metaView").textContent = elapsed + (data.intent ? " · 意图 " + data.intent : "");
+  const ctxNote = lastHadContext ? "追问(延续上一轮上下文)" : "新话题(未携带上下文)";
+  $("metaView").textContent = elapsed + (data.intent ? " · 意图 " + data.intent : "") + " · " + ctxNote;
 
   if (data.ok === false) {
     $("answerView").innerHTML = `<div class="fail">请求失败: ${esc(data.error || "未知错误")}</div>`;
@@ -230,7 +234,8 @@ function render(data) {
 // M10: 阶段进度条(与引擎阶段一一对应) + 已用秒数计时器 + 流式不可用回落
 const STAGES = ["理解问题", "检索相关表和字段", "生成查询计划", "检查查询计划",
                 "生成SQL", "安全校验", "执行", "检查结果", "解释结果", "自动修复"];
-let es = null, timerId = null, settled = false, lastContext = null;
+let timerId = null, settled = false, lastContext = null, lastHadContext = false,
+    streamAbort = null, requestSeq = 0;
 
 function resetSteps() {
   $("steps").innerHTML = STAGES.map((s) => `<li data-stage="${esc(s)}">${esc(s)}</li>`).join("");
@@ -274,7 +279,9 @@ function finish(data) {
 }
 
 // 回落路径: 与流式之前完全一致的 POST /api/ask(流式不可用时不白屏)
-async function askOnce(question, note) {
+async function askOnce(question, note, reqId) {
+  if (reqId != null && reqId !== requestSeq) return;
+  lastHadContext = !!lastContext;
   statusMsg(note || "Agent 处理中: 理解 → 检索 → 计划 → 检查 → SQL → 安全校验 → 执行 → 结果 → 解释 …", true);
   startTimer();
   try {
@@ -283,7 +290,9 @@ async function askOnce(question, note) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, clarify: false, context: lastContext || null })
     });
-    finish(await resp.json());
+    const data = await resp.json();
+    if (reqId != null && reqId !== requestSeq) return;
+    finish(data);
   } catch (e) {
     stopTimer();
     askBtn.disabled = false;
@@ -291,61 +300,123 @@ async function askOnce(question, note) {
   }
 }
 
-// M10: EventSource 消费 /api/ask/stream —— 每个阶段到达即点亮, 结束事件里带完整结果
-function streamAsk(question) {
+// M11: POST + ReadableStream 消费 /api/ask/stream —— 问题与上下文走 JSON body, 不出现在 URL
+async function streamAsk(question, reqId) {
   settled = false;
-  const ctx_q = lastContext ? "&context=" + encodeURIComponent(JSON.stringify(lastContext)) : "";
-  const url = "/api/ask/stream?q=" + encodeURIComponent(question) + "&clarify=false" + ctx_q;
-  let stream = null;
-  try { stream = new EventSource(url); } catch (e) { askOnce(question); return; }
-  es = stream;
-  // 20s 内没有第一条阶段事件(正常 1~3s 就有) → 认为流式不可用, 回落一次性接口
-  const guard = setTimeout(() => {
-    if (settled) return;
-    settled = true;
-    try { stream.close(); } catch (e) {}
-    es = null;
-    askOnce(question, "流式无响应, 已回落到一次性接口 …");
-  }, 20000);
-  stream.onmessage = (msg) => {
-    let ev;
-    try { ev = JSON.parse(msg.data); } catch (e) { return; }
-    if (ev.type === "stage") {
-      markStage(ev.stage, ev.status);
-    } else if (ev.type === "done" && !settled) {
-      settled = true;
-      clearTimeout(guard);
-      try { stream.close(); } catch (e) {}
-      es = null;
-      finish(ev.result || {});
-    }
-  };
-  stream.onerror = () => {
+  const body = { question, clarify: false, context: lastContext || null };
+  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  streamAbort = ctrl;
+  let guard = null;
+  const armGuard = () => {
     clearTimeout(guard);
-    try { stream.close(); } catch (e) {}
-    if (!settled) {
+    // 20s 内没有任何进展(正常 1~3s 就有阶段事件) → 回落一次性接口
+    guard = setTimeout(() => {
+      if (settled || reqId !== requestSeq) return;
       settled = true;
-      es = null;
-      askOnce(question, "流式连接断开, 已回落到一次性接口 …");
-    }
+      if (streamAbort === ctrl) streamAbort = null;
+      if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+      askOnce(question, "流式无响应, 已回落到一次性接口 …", reqId);
+    }, 20000);
   };
+  armGuard();
+  let resp = null;
+  try {
+    resp = await fetch("/api/ask/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined
+    });
+  } catch (e) {
+    clearTimeout(guard);
+    if (reqId !== requestSeq) return;
+    if (!settled) { settled = true; streamAbort = null; askOnce(question, "流式不可用, 已回落到一次性接口 …", reqId); }
+    return;
+  }
+  if (!resp.ok || !resp.body || typeof resp.body.getReader !== "function") {
+    clearTimeout(guard);
+    if (reqId !== requestSeq) return;
+    if (!settled) { settled = true; streamAbort = null; askOnce(question, "流式不可用, 已回落到一次性接口 …", reqId); }
+    return;
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  try {
+    while (!settled && reqId === requestSeq) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      armGuard();
+      buf += decoder.decode(value, { stream: true });
+      let cut;
+      while (!settled && (cut = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, cut);
+        buf = buf.slice(cut + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+          if (ev.type === "stage") {
+            markStage(ev.stage, ev.status);
+          } else if (ev.type === "done") {
+            if (reqId !== requestSeq) return;
+            settled = true;
+            clearTimeout(guard);
+            if (streamAbort === ctrl) streamAbort = null;
+            finish(ev.result || {});
+            try { await reader.cancel(); } catch (e) {}
+            return;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    // 网络中断或主动 abort: 交给下方 settled 判断是否回落
+  } finally {
+    clearTimeout(guard);
+  }
+  if (!settled && reqId === requestSeq) {
+    settled = true;
+    streamAbort = null;
+    askOnce(question, "流式连接中断, 已回落到一次性接口 …", reqId);
+  }
 }
 
 async function ask() {
   const question = q.value.trim();
   if (!question) { statusMsg("请先输入问题。", true); return; }
+  const reqId = ++requestSeq;
   askBtn.disabled = true;
-  if (es) { try { es.close(); } catch (e) {} es = null; }
+  if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
+  lastHadContext = !!lastContext;
   resetSteps();
   statusMsg("Agent 处理中: 理解 → 检索 → 计划 → 检查 → SQL → 安全校验 → 执行 → 结果 → 解释 …", true);
   startTimer();
-  if (window.EventSource) {
-    streamAsk(question);
+  if (typeof window.ReadableStream !== "undefined" && typeof window.fetch === "function") {
+    streamAsk(question, reqId);
   } else {
     settled = true;
-    askOnce(question, "浏览器不支持流式, 已回落到一次性接口 …");
+    askOnce(question, "浏览器不支持流式, 已回落到一次性接口 …", reqId);
   }
 }
+
+// 新话题: 清空上下文, 下一问不再携带上一轮的 question/sql/结论
+$("newTopicBtn").addEventListener("click", () => {
+  requestSeq++;  // 让仍在途的旧流/回落回调全部失效
+  lastContext = null;
+  lastHadContext = false;
+  settled = true;
+  if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
+  stopTimer();
+  askBtn.disabled = false;
+  result.classList.add("hidden");
+  $("answerView").innerHTML = "";
+  $("metaView").textContent = "";
+  $("steps").innerHTML = "";
+  statusMsg("已开启新话题: 下一问不会携带上一轮上下文。", true);
+  setTimeout(() => { if (!askBtn.disabled) statusMsg("", false); }, 3000);
+  q.focus();
+});
 
 askBtn.addEventListener("click", ask);
 q.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
