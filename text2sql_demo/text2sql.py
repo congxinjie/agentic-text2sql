@@ -450,19 +450,45 @@ def validate_sql(sql: str) -> str:
     return first_stmt
 
 
-def run_query(db_path: str, sql: str):
-    """在只读连接上执行 SQL, 返回 (列名, 行列表, 是否截断)。"""
+def run_query(db_path: str, sql: str, max_rows: int = MAX_ROWS,
+              timeout_s: float | None = 15.0):
+    """在只读连接上执行 SQL, 返回 (列名, 行列表, 是否截断)。
+
+    max_rows: 结果行上限(默认 MAX_ROWS, 兼容原无参调用); truncated 表示是否被截断。
+    timeout_s: >0 时启用 SQLite 进度回调熔断; None/<=0 表示不限时(兼容旧行为)。
+    """
+    limit = max(1, int(max_rows))
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    deadline = None
+    if timeout_s is not None and float(timeout_s) > 0:
+        deadline = time.monotonic() + float(timeout_s)
+
+    def _on_progress() -> int:
+        return 1 if deadline is not None and time.monotonic() > deadline else 0
+
     try:
         conn.execute("PRAGMA query_only=ON")
-        cur = conn.execute(sql)
-        if cur.description is None:
-            raise ValueError("语句不产生查询结果")
-        headers = [d[0] for d in cur.description]
-        rows = cur.fetchmany(MAX_ROWS + 1)
-        truncated = len(rows) > MAX_ROWS
-        return headers, rows[:MAX_ROWS], truncated
+        if deadline is not None:
+            conn.set_progress_handler(_on_progress, 10000)
+        try:
+            cur = conn.execute(sql)
+            if cur.description is None:
+                raise ValueError("语句不产生查询结果")
+            headers = [d[0] for d in cur.description]
+            rows = cur.fetchmany(limit + 1)
+        except sqlite3.Error as e:
+            if "interrupt" in str(e).lower():
+                # 超时统一转成可读 ValueError: 与其它执行错误一样进入一次自动修复;
+                # 若仍超时, run() 会以可读的 Answer.error 返回(不把 "interrupted" 原文暴露给用户)。
+                raise ValueError(f"SQL 查询超时(超过 {float(timeout_s):g} 秒), 已中断") from e
+            raise
+        truncated = len(rows) > limit
+        return headers, rows[:limit], truncated
     finally:
+        try:
+            conn.set_progress_handler(None, 0)
+        except sqlite3.Error:
+            pass
         conn.close()
 
 
@@ -768,6 +794,14 @@ class QueryAgent:
     def on_stage(self, value):
         self._local.on_stage = value
 
+    def _dialect_hint(self) -> str:
+        """非 SQLite 方言的提示词补充; SQLite 返回空串, 保证默认提示词逐字不变。"""
+        dialect = (getattr(self.adapter, "dialect", "sqlite") or "sqlite").strip()
+        if dialect.lower() == "sqlite":
+            return ""
+        return (f"\n\n目标数据库方言: {dialect}(非 SQLite)。请使用 {dialect} 标准语法; "
+                f"禁止使用 SQLite 专有函数(如 substr/strftime)与 SQLite 专有写法。")
+
     # ---- 基础设施 ----
     def _log(self, msg: str):
         if self.verbose:
@@ -966,6 +1000,7 @@ class QueryAgent:
                 f"已检索表字段:\n" +
                 "\n".join(f"- {t}: {', '.join(r.columns.get(t, self.meta.get(t, [])))}" for t in r.tables) +
                 f"\n\n请输出查询计划 JSON(只输出 JSON)。")
+        user += self._dialect_hint()
         plan = llm_json(PLAN_SYS, user, self.api_key)
         self._stage("生成查询计划", "OK", f"计划: {plan.get('summary', '')} | "
                                          f"表={plan.get('tables')} | 聚合={plan.get('aggregations')}")
@@ -1329,6 +1364,7 @@ class QueryAgent:
         hints = [ex for kw, ex in self.sql_hints.items() if kw in trigger]
         if hints:
             user += "\n\n口径示例(必须照此口径写 SQL, 示例优先于规则文字):\n" + "\n".join(hints)
+        user += self._dialect_hint()
         sql = llm_chat(
             "你是 SQLite 只读查询助手。根据查询计划生成一条精确的 SQL。只输出 SQL 本身。尽量完整不要截断。",
             user, self.api_key, max_tokens=2800)
@@ -1486,6 +1522,7 @@ class QueryAgent:
                 f"问题: {u.summary}\n查询计划:\n{json.dumps(plan, ensure_ascii=False)}\n\n"
                 f"SQL 存在问题:\n{sql}\n\n问题描述:\n{reason}\n\n"
                 f"请根据问题描述修正 SQL, 只输出修正后的完整 SQL, 不要解释。")
+        user += self._dialect_hint()
         new_sql = llm_chat("你是 SQLite 专家, 负责修复一条出错的只读 SQL。只输出修正后的 SQL 本身, 尽量完整: 不要截断、不要写注释或解释。",
                            user, self.api_key, max_tokens=2800)
         cleaned = validate_sql(new_sql)
@@ -1761,12 +1798,12 @@ class QueryAgent:
         # 7 执行(失败自动修复一次)
         try:
             headers, rows, truncated = self._execute(sql)
-        except (sqlite3.Error, ValueError) as e:
+        except (sqlite3.Error, ValueError, _DB_LAYER.AdapterQueryError) as e:
             try:
                 sql = self._repair_sql(sql, e, u, plan)
                 ans.sql = sql
                 headers, rows, truncated = self._execute(sql)
-            except (sqlite3.Error, ValueError) as e2:
+            except (sqlite3.Error, ValueError, _DB_LAYER.AdapterQueryError) as e2:
                 self.trace.begin_stage()
                 self._stage("执行", "FAIL", f"修复后仍失败: {e2}")
                 ans.error = f"SQL 执行失败且自动修复未成功: {e2}"
@@ -1789,7 +1826,7 @@ class QueryAgent:
                 ans.query_plan = self._query_plan
                 ans.headers, ans.rows, ans.truncated = headers, rows, truncated
                 notes, _ = self._check_result(headers, rows, truncated, plan)
-            except (sqlite3.Error, ValueError) as e:
+            except (sqlite3.Error, ValueError, _DB_LAYER.AdapterQueryError) as e:
                 self.trace.begin_stage()
                 self._stage("检查结果", "WARN", f"输出列修复失败: {e}")
 

@@ -27,7 +27,7 @@
     13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
     14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端 POST 流式/新话题钩子 + 访问日志脱敏 + Streamlit 图表/下载
     15 concurrency  多线程并发隔离断言  同一 QueryAgent 双线程 run: trace/SQL/on_stage 互不串扰; 总耗时 < 0.35s(未被全局锁串行化)
-    16 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)
+    16 db-adapter   数据库适配层断言    默认 SQLite 委托原实现; max_rows 透传; SQLite 超时熔断; 方言提示; AdapterQueryError 触发自修复(非 SQLite); RAG 按表 schema 经 adapter; 非 SQLite 串拒绝
 
 为什么这些能进 CI: 它们都不需要 enterprise.db(大表不入库)、不需要 API 密钥、不需要联网。
 评测(run_eval.py)与边界用例(run_edge_cases.py)刻意不在 CI 内 —— 见 README 的"CI / 自动校验"一节。
@@ -1450,12 +1450,93 @@ def check_db_adapter():
             problems.append(f"老式 adapter 场景直连了 sqlite3.connect: {connects2}")
         if ans4 is not None and (ans4.error or not (ans4.sql or "").strip()):
             problems.append(f"老式 adapter 在 RAG 模式下未跑通: error={ans4.error}")
+
+        # max_rows 必须真正透传(旧实现写死 100)
+        _h1, _r1, _tr1 = ag.adapter.run_query(
+            "SELECT cust_id FROM customers ORDER BY cust_id", max_rows=1)
+        if len(_r1) != 1 or not _tr1:
+            problems.append(f"SqliteAdapter max_rows 未生效: rows={_r1!r} truncated={_tr1}")
+
+        # SQLite 超时熔断: 递归 CTE 必须在 1s 内被中断并给出可读错误
+        slow_sql = ("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL "
+                    "SELECT x+1 FROM cnt WHERE x<10000000) SELECT COUNT(*) FROM cnt")
+        _t0 = time.time()
+        try:
+            ag.adapter.run_query(slow_sql, timeout_s=0.01)
+            problems.append("SQLite 超时查询未被中断")
+        except Exception as e:
+            if "超时" not in str(e):
+                problems.append(f"超时错误信息不清晰: {type(e).__name__}: {e}")
+        _slow_elapsed = time.time() - _t0
+        if _slow_elapsed >= 1.0:
+            problems.append(f"超时中断耗时 {_slow_elapsed:.2f}s >= 1.0s")
+
+        # 方言类属性 + AdapterQueryError 触发自修复(非 SQLite 提示词须含方言名)
+        if lay.BaseAdapter.dialect != "sql" or lay.SqliteAdapter.dialect != "sqlite":
+            problems.append("adapter dialect 类属性不符合约定")
+        if ag._dialect_hint() != "":
+            problems.append("SQLite 默认提示词被方言提示污染")
+
+        class PgFake:
+            name = "pg-fake"
+            dialect = "postgresql"
+
+            def __init__(self):
+                self.calls = 0
+
+            def table_meta(self):
+                return mod.get_table_meta(str(db))
+
+            def schema_text(self, sample_rows=0, sensitive_columns=None, tables=None):
+                return "-- pg fake schema"
+
+            def run_query(self, sql, max_rows=100):
+                self.calls += 1
+                if self.calls == 1:
+                    raise lay.AdapterQueryError("column does not exist")
+                return (["客户数"], [(2,)], False)
+
+            def analyze_plan(self, sql):
+                return {}
+
+        pg = PgFake()
+        captured = []
+        orig_chat5 = mod.llm_chat
+        install_stub(mod)
+        _stub_chat = mod.llm_chat
+
+        def cap_chat(system, user, api_key, max_tokens=1500):
+            captured.append(user)
+            return _stub_chat(system, user, api_key, max_tokens)
+
+        mod.llm_chat = cap_chat
+        pg_ans, pg_err = None, ""
+        try:
+            pg_agent = mod.QueryAgent("postgresql://ci/db", "ci-stub-key", verbose=False,
+                                      db_adapter=pg)
+            pg_ans = pg_agent.run(SMOKE_QUESTION, clarify=False)
+        except Exception as e:
+            pg_err = f"{type(e).__name__}: {e}"
+        finally:
+            mod.llm_chat = orig_chat5
+        if pg_err:
+            problems.append(f"postgresql adapter 修复链路异常: {pg_err}")
+        elif pg_ans is not None:
+            if pg_ans.error or not (pg_ans.sql or "").strip():
+                problems.append(f"AdapterQueryError 未触发成功自修复: error={pg_ans.error}")
+            if pg.calls < 2:
+                problems.append(f"AdapterQueryError 未触发重试: calls={pg.calls}")
+            if not any("修复后重试" in (e.detail or "") for e in pg_ans.trace.entries):
+                problems.append("AdapterQueryError 未进入自动修复阶段")
+            if not any("postgresql" in u for u in captured):
+                problems.append("非 SQLite 方言提示词未包含 postgresql")
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"数据库适配层断言失败 {len(problems)} 处"
-    return True, ("默认 SQLite 委托原实现(meta/schema/执行一致); 注入 adapter 生效; "
-                  "RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)")
+    return True, ("默认 SQLite 委托原实现; max_rows 透传与 truncated 正确; 超时熔断 <1s; "
+                  "dialect 提示仅非 SQLite 注入; AdapterQueryError 触发一次自修复; "
+                  "RAG 按表 schema 经 adapter 且不直连 sqlite3; 非 SQLite 串明确拒绝")
 
 
 CHECKS = [
