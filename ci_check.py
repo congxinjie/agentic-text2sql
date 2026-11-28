@@ -26,7 +26,7 @@
     12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词
     13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
     14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端钩子 + Streamlit 图表/下载
-    15 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; 非 SQLite 串明确拒绝(负对照)
+    15 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)
 
 为什么这些能进 CI: 它们都不需要 enterprise.db(大表不入库)、不需要 API 密钥、不需要联网。
 评测(run_eval.py)与边界用例(run_edge_cases.py)刻意不在 CI 内 —— 见 README 的"CI / 自动校验"一节。
@@ -1044,11 +1044,129 @@ def check_db_adapter():
             pass
         if not isinstance(lay.make_adapter(str(db)), lay.SqliteAdapter):
             problems.append("make_adapter 未返回 SqliteAdapter")
+
+        # 正对照: 默认 SQLite 下 RAG 的按表 schema 仍与 build_schema(tables=[t]) 逐字一致
+        sliced_default = ag._short_schema(["customers"])
+        if sliced_default != mod.build_schema(str(db), 0, None, tables=["customers"]):
+            problems.append("默认 SQLite 的 RAG 按表 schema 与 build_schema 不一致")
+
+        # RAG 模式必须经注入 adapter 按表取 schema, 且不得绕过 adapter 直连 sqlite3
+        class RagFake:
+            name = "rag-fake"
+
+            def __init__(self):
+                self.calls = []
+
+            def table_meta(self):
+                return {"customers": ["cust_id", "name", "region", "risk_level", "assets_amount"],
+                        "orders": ["order_id", "cust_id", "amount", "order_date"]}
+
+            def schema_text(self, sample_rows=0, sensitive_columns=None, tables=None):
+                self.calls.append(None if tables is None else list(tables))
+                return "-- rag-fake schema: " + ",".join(tables or ["<all>"])
+
+            def run_query(self, sql, max_rows=100):
+                return (["客户数"], [(2,)], False)
+
+            def analyze_plan(self, sql):
+                return {}
+
+        rag_fake = RagFake()
+        connects = []
+        orig_connect = sqlite3.connect
+        orig_chat = mod.llm_chat
+
+        def spy_connect(*a, **kw):
+            connects.append(a[:1])
+            return orig_connect(*a, **kw)
+
+        sqlite3.connect = spy_connect
+        ag3 = ans3 = None
+        ctx3, err3 = "", ""
+        try:
+            ag3 = mod.QueryAgent("mysql://ci/rag", "ci-stub-key", verbose=False,
+                                 db_adapter=rag_fake, retrieve_mode="rag", rag_top_k=1)
+            install_stub(mod)
+            ans3 = ag3.run(SMOKE_QUESTION, clarify=False)
+            ctx3 = ag3._ctx()
+        except Exception as e:  # 绕过 adapter 时会去连假 DSN, 转成可读断言而不是 traceback
+            err3 = f"{type(e).__name__}: {e}"
+        finally:
+            sqlite3.connect = orig_connect
+            mod.llm_chat = orig_chat
+        sliced_calls = [c for c in rag_fake.calls if c is not None]
+        if err3:
+            problems.append(f"RAG + 注入 adapter 运行异常: {err3}")
+        if not sliced_calls:
+            problems.append("RAG 模式未按表调用 adapter.schema_text(tables=...)(疑似绕过 adapter)")
+        if ag3 is not None and sliced_calls and set(ag3._rag_tables) != {t for c in sliced_calls for t in c}:
+            problems.append(f"按表 schema 的表与 RAG 召回不一致: {sliced_calls} vs {ag3._rag_tables}")
+        if "-- rag-fake schema" not in ctx3:
+            problems.append("RAG 提示词里的候选表 schema 未来自注入 adapter")
+        if connects:
+            problems.append(f"RAG 模式直连了 sqlite3.connect: {connects}")
+        if ans3 is not None and (ans3.error or not (ans3.sql or "").strip()):
+            problems.append(f"RAG + 注入 adapter 未跑通: error={ans3.error} sql={ans3.sql!r}")
+
+        # 负对照: schema_text 不接 tables 的老式 adapter 不得崩溃, 也不得改去读 SQLite
+        class LegacyFake:
+            name = "legacy-fake"
+
+            def __init__(self):
+                self.calls = []
+
+            def table_meta(self):
+                return {"customers": ["cust_id", "name", "region", "risk_level", "assets_amount"],
+                        "orders": ["order_id", "cust_id", "amount", "order_date"]}
+
+            def schema_text(self, sample_rows=0, sensitive_columns=None):
+                self.calls.append("full")
+                return "-- legacy schema"
+
+            def run_query(self, sql, max_rows=100):
+                return (["客户数"], [(2,)], False)
+
+            def analyze_plan(self, sql):
+                return {}
+
+        legacy = LegacyFake()
+        connects2 = []
+        orig_chat2 = mod.llm_chat
+
+        def spy_connect2(*a, **kw):
+            connects2.append(a[:1])
+            return orig_connect(*a, **kw)
+
+        sqlite3.connect = spy_connect2
+        ag4 = ans4 = None
+        ctx4, err4 = "", ""
+        try:
+            ag4 = mod.QueryAgent("mysql://ci/legacy", "ci-stub-key", verbose=False,
+                                 db_adapter=legacy, retrieve_mode="rag", rag_top_k=1)
+            install_stub(mod)
+            ans4 = ag4.run(SMOKE_QUESTION, clarify=False)
+            ctx4 = ag4._ctx()
+        except Exception as e:
+            err4 = f"{type(e).__name__}: {e}"
+        finally:
+            sqlite3.connect = orig_connect
+            mod.llm_chat = orig_chat2
+        if err4:
+            problems.append(f"老式 adapter 在 RAG 模式下运行异常: {err4}")
+        if len(legacy.calls) != 2:
+            problems.append(f"老式 adapter 未做全库兜底/重复调用: calls={legacy.calls}")
+        if "-- legacy schema" not in ctx4:
+            problems.append("老式 adapter 的 schema 未被 RAG 提示词使用")
+        if connects2:
+            problems.append(f"老式 adapter 场景直连了 sqlite3.connect: {connects2}")
+        if ans4 is not None and (ans4.error or not (ans4.sql or "").strip()):
+            problems.append(f"老式 adapter 在 RAG 模式下未跑通: error={ans4.error}")
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"数据库适配层断言失败 {len(problems)} 处"
-    return True, "默认 SQLite 委托原实现(meta/schema/执行一致); 注入 adapter 生效; 非 SQLite 串明确拒绝(负对照)"
+    return True, ("默认 SQLite 委托原实现(meta/schema/执行一致); 注入 adapter 生效; "
+                  "RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)")
 
 
 CHECKS = [

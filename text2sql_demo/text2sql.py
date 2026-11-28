@@ -32,6 +32,7 @@
     TEXT2SQL_LOG_DIR    可选, 日志目录(默认 <仓库根>/logs)
 """
 
+import inspect
 import json
 import logging
 import os
@@ -736,13 +737,37 @@ class QueryAgent:
         self._rag_tables = list(self._rag_index.select(question, self.rag_top_k))
         return self._rag_tables
 
+    def _adapter_slices_schema(self) -> bool:
+        """适配器是否支持 schema_text(..., tables=[表名]) 按表裁剪。
+
+        用 inspect 判断形参, 不用 try/except TypeError —— 避免把适配器内部真正的 TypeError 吞掉。
+        无签名信息(C 实现等)时按支持处理, 走标准接口。
+        """
+        try:
+            params = inspect.signature(self.adapter.schema_text).parameters
+        except (TypeError, ValueError):
+            return True
+        if "tables" in params:
+            return True
+        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     def _short_schema(self, tables: list) -> str:
+        """RAG 模式下的候选表 schema: 一律经 adapter 生成, 不直连 sqlite3(非 SQLite 库也适用)。"""
         parts = []
+        sliced = self._adapter_slices_schema()
         for t in tables:
             key = str(t).lower()
             if key not in self._short_schema_cache:
-                self._short_schema_cache[key] = build_schema(
-                    self.db_path, self.sample_rows, self.sensitive_columns, tables=[t])
+                if sliced:
+                    self._short_schema_cache[key] = self.adapter.schema_text(
+                        self.sample_rows, self.sensitive_columns, tables=[t])
+                else:
+                    # 老式 adapter 的 schema_text 不接 tables: 退化为一次全库 schema 并复用,
+                    # 仍然由 adapter 提供(不是绕过 adapter 去读 SQLite)。
+                    if "" not in self._short_schema_cache:
+                        self._short_schema_cache[""] = self.adapter.schema_text(
+                            self.sample_rows, self.sensitive_columns)
+                    return self._short_schema_cache[""]
             parts.append(self._short_schema_cache[key])
         return "\n\n".join(parts)
 
