@@ -1270,12 +1270,18 @@ def check_ui():
                      ("SENSITIVE_COLUMNS", "sensitive_columns"), ("ENTITIES", "entities")):
         if getattr(rv, var) != biz.get(key):
             problems.append(f"run_eval.{var} 与 enterprise_biz.json[{key}] 不一致")
+    # app_core 模块级向后兼容常量: app.py 直接引用 app_core.SQL_HINTS
+    ac = load_module("app_core_ci", ROOT / "text2sql_demo" / "app_core.py")
+    if not hasattr(ac, "SQL_HINTS") or not isinstance(ac.SQL_HINTS, dict):
+        problems.append("app_core.SQL_HINTS 缺失或非 dict(向后兼容被破坏)")
+    elif ac.SQL_HINTS != biz["sql_hints"]:
+        problems.append("app_core.SQL_HINTS 与 enterprise_biz.json 不一致")
     if problems:
         for pr in problems:
             print(f"      {pr}")
         return False, f"交互层断言失败 {len(problems)} 处"
     return True, ("图表 SVG/CSV 导出生成正确(含单列负对照); 前端流式/新话题钩子齐备; "
-                  "服务端终止块与日志脱敏; app_core 无评测目录依赖; "
+                  "服务端终止块与日志脱敏; app_core 无评测目录依赖且保留 SQL_HINTS 兼容常量; "
                   "followup 拼接与触发条件正确; run_eval 五导出与 enterprise_biz.json 同源")
 
 

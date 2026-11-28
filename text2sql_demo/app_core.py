@@ -25,13 +25,22 @@ def load_biz() -> dict:
         return json.load(f)
 
 
+_BIZ = load_biz()
+
+# 向后兼容的模块级常量(与评测 harness 同名同源, 供 app.py 等旧调用方直接引用)。
+# 注意: 只从 JSON 派生, 绝不重新依赖评测目录。
+ENTERPRISE_BIZ = _BIZ["biz_context"]
+SQL_HINTS = _BIZ["sql_hints"]
+CALIBER_ASSERTIONS = _BIZ.get("caliber_assertions") or []
+SENSITIVE_COLUMNS = _BIZ["sensitive_columns"]
+ENTITIES = _BIZ["entities"]
+
+
 def build_agent() -> text2sql.QueryAgent:
     """构造企业库 Agent: 库=enterprise.db(只读), 语义=biz_context + sql_hints 注入。"""
-    biz = load_biz()
     return text2sql.QueryAgent(DB, text2sql.load_api_key(), verbose=False,
-                               biz_context=biz["biz_context"], sql_hints=biz["sql_hints"],
-                               sensitive_columns=biz["sensitive_columns"],
-                               entities=biz["entities"])
+                               biz_context=ENTERPRISE_BIZ, sql_hints=SQL_HINTS,
+                               sensitive_columns=SENSITIVE_COLUMNS, entities=ENTITIES)
 
 
 def answer(agent: text2sql.QueryAgent, question: str, pending: dict | None = None,
