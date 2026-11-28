@@ -45,9 +45,6 @@ import schema_rag
 import sys
 import threading
 import time
-import unicodedata
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -61,6 +58,8 @@ if sys.version_info < (3, 10):
         "请改用 python3.10+ / python3.11+ 运行(例如: python3.11 text2sql.py \"问题\")。"
     )
 
+import cli_display
+import llm_client
 import prompts
 import sql_guard
 from prompts import (STAGE_TITLES, FALLBACK_EXPLANATION, BUSINESS_DESC,
@@ -69,6 +68,7 @@ from prompts import (STAGE_TITLES, FALLBACK_EXPLANATION, BUSINESS_DESC,
 from sql_guard import (build_schema, get_table_meta, strip_comments, split_statements,
                        _mask_string_literals, _column_ref_re, _with_main_verb,
                        validate_sql, run_query, format_followup_question)
+from cli_display import disp_width, pad, print_table
 
 # ================= 配置 =================
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
@@ -121,110 +121,25 @@ LOG = setup_logging(level=os.environ.get("TEXT2SQL_LOG_LEVEL", "INFO"))
 # 阶段运行期间可接受的异常类型(LLM 调用/解析/类型错误), 由 run() 统一兜底
 STAGE_ERRORS = (ValueError, RuntimeError, TypeError, AttributeError)
 
-# ================= LLM 客户端 =================
+# ================= LLM 客户端(实现迁至 llm_client.py, 此处为兼容薄包装) =================
 def load_api_key() -> str:
-    env = os.environ.get("LLM_API_KEY")
-    if env:
-        return env
-    env_file = HERE / ".env.local"
-    if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("LLM_API_KEY="):
-                return line.split("=", 1)[1].strip()
-    print("[错误] 未找到 LLM_API_KEY。请在环境变量或 .env.local 中配置。", file=sys.stderr)
-    sys.exit(1)
+    return llm_client.load_api_key(HERE)
+
+
+extract_json = llm_client.extract_json
 
 
 def llm_chat(system: str, user: str, api_key: str, max_tokens: int = 1500) -> str:
-    """调用 OpenAI 兼容接口, 返回文本。M3.7: 超时/连接/429/5xx 指数退避重试(纯调用层, 不动状态机)。"""
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
-    retryable_http = {429, 500, 502, 503, 504}
-    max_attempts = 3
-    for attempt in range(max_attempts):
-        req = urllib.request.Request(
-            f"{BASE_URL}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {api_key}"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                data = json.load(resp)
-            try:
-                content = data["choices"][0]["message"]["content"]
-            except (KeyError, IndexError) as e:
-                raise RuntimeError(f"LLM 响应格式异常: {str(data)[:300]}") from e
-            # M9: 空返回是野外最难发现的问题, 必须记 WARNING(不改行为: 仍返回空串)
-            if isinstance(content, str) and not content.strip():
-                LOG.warning("[LLM 空返回] 模型返回空内容: model=%s max_tokens=%d 提示长度=%d",
-                            MODEL, max_tokens, len(user))
-            return content.strip()
-        except urllib.error.HTTPError as e:
-            if e.code in retryable_http and attempt < max_attempts - 1:
-                delay = 1.5 * (2 ** attempt)  # 1.5s / 3s 退避
-                LOG.warning("[LLM 重试] HTTP %d, 第 %d/%d 次尝试失败, %.1fs 后退避重试",
-                            e.code, attempt + 1, max_attempts, delay)
-                time.sleep(delay)
-                continue
-            body = e.read().decode("utf-8", "replace")[:500]
-            raise RuntimeError(f"LLM API HTTP {e.code}: {body}") from e
-        except (urllib.error.URLError, TimeoutError) as e:
-            if attempt < max_attempts - 1:
-                delay = 1.5 * (2 ** attempt)
-                LOG.warning("[LLM 重试] 连接异常 %s, 第 %d/%d 次尝试失败, %.1fs 后退避重试",
-                            type(e).__name__, attempt + 1, max_attempts, delay)
-                time.sleep(delay)
-                continue
-            reason = getattr(e, "reason", e)
-            raise RuntimeError(f"LLM API 连接失败: {reason}") from e
-
-
-def extract_json(text: str):
-    """从 LLM 输出中提取 JSON(容忍 markdown 代码块和前后杂讯)。"""
-    t = text.strip()
-    t = re.sub(r"^```(?:json)?\s*", "", t)
-    t = re.sub(r"\s*```$", "", t)
-    try:
-        return json.loads(t)
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\{.*\}", t, re.S)
-    if m:
-        try:
-            return json.loads(m.group(0))
-        except json.JSONDecodeError:
-            pass
-    raise ValueError(f"LLM 返回无法解析为 JSON: {text[:200]!r}")
+    """动态读取模块级 BASE_URL/MODEL/LOG, 保持旧版可 monkeypatch/改配置的行为。"""
+    return llm_client.llm_chat(system, user, api_key, max_tokens=max_tokens,
+                               base_url=BASE_URL, model=MODEL, logger=LOG)
 
 
 def llm_json(system: str, user: str, api_key: str, max_tokens: int = 2000) -> dict:
-    """要求 LLM 输出 JSON 对象; 解析失败或非对象时带错误信息重试一次。"""
-    for attempt in range(2):
-        raw = llm_chat(system, user, api_key, max_tokens=max_tokens)
-        try:
-            data = extract_json(raw)
-            if not isinstance(data, dict):
-                raise ValueError(f"LLM 返回了 JSON 但类型是 {type(data).__name__}, 需要对象")
-            return data
-        except ValueError as e:
-            if attempt == 0:
-                LOG.warning("[LLM JSON 解析失败] 带错误信息重试一次: %s", str(e)[:160])
-                user = (f"{user}\n\n[系统] 你上次的输出无法解析为合法 JSON 对象(可能被截断): {e}\n"
-                        f"上次输出(开头200字符): {raw[:200]}\n"
-                        f"请重新输出一个【完整】的 JSON 对象。务必精简内容、不要多余文字、不要 markdown 代码块。")
-                continue
-            raise
-    raise ValueError("LLM JSON 解析失败(重试后仍失败)")
+    """始终把当前模块的 llm_chat 作为 chat_fn 传入: patch text2sql.llm_chat 必须生效。"""
+    return llm_client.llm_json(system, user, api_key, max_tokens=max_tokens,
+                               chat_fn=llm_chat, base_url=BASE_URL,
+                               model=MODEL, logger=LOG)
 
 
 # ================= 数据模型 =================
@@ -1479,73 +1394,9 @@ class QueryAgent:
         return ans
 
 
-# ================= 展示 =================
-def disp_width(s):
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-               for ch in str(s))
-
-
-def pad(s, width):
-    return str(s) + " " * max(0, width - disp_width(s))
-
-
-def print_table(rows, headers):
-    if not rows:
-        print("(无结果)")
-        return
-    trunc = lambda v: (str(v)[:30] + "…") if len(str(v)) > 30 else str(v)
-    rows = [[trunc(v) for v in r] for r in rows]
-    widths = [max(disp_width(h), *(disp_width(r[i]) for r in rows))
-              for i, h in enumerate(headers)]
-    fmt = lambda row: "  ".join(pad(v, widths[i]) for i, v in enumerate(row))
-    print(fmt(headers))
-    print("  ".join("-" * w for w in widths))
-    for r in rows:
-        print(fmt(r))
-    print(f"共 {len(rows)} 行")
-
-
-def print_answer(ans: Answer):
-    print("\n" + "=" * 64)
-    print(f"问题: {ans.question}")
-    if getattr(ans, "intent", ""):
-        print(f"[意图] {ans.intent}")
-    if getattr(ans, "decomposed", False):
-        _subs = " | ".join(str(s.get("question") or "") for s in (ans.sub_answers or []))
-        print("[任务分解] 子问题: " + _subs)
-    if not ans.answerable:
-        print(f"[拒绝回答] {ans.reject_reason}")
-        print(ans.trace.render())
-        return
-    if ans.needs_clarification:
-        print("[需要追问] 以下信息不明确, 请在交互模式下补充:")
-        for m in ans.needs_clarification:
-            print(f"  - {m}")
-        print(ans.trace.render())
-        return
-    if ans.error:
-        print(f"[失败] {ans.error}")
-        if ans.rows:
-            print("\n[已获取的查询结果]")
-            print_table(ans.rows, ans.headers)
-        print(ans.trace.render())
-        return
-    print(f"\n[SQL]\n{ans.sql}\n")
-    print("[查询结果]")
-    print_table(ans.rows, ans.headers)
-    _qp = getattr(ans, "query_plan", {}) or {}
-    if _qp:
-        print("[执行计划] 全表扫描 " + str(_qp.get("n_full_scan", 0)) + " · 索引扫描 " + str(_qp.get("n_index_scan", 0)) + " · 索引搜索 " + str(_qp.get("n_search", 0)))
-    if ans.truncated:
-        print(f"(结果超过 {MAX_ROWS} 行, 仅显示前 {MAX_ROWS} 行)")
-    if ans.entities:
-        _zh = {"explicit": "问题直指", "implied": "计划隐含"}
-        print("\n[实体] " + "; ".join(
-            f"{e.get('name')}({_zh.get(e.get('source'), e.get('source'))}, "
-            f"{e.get('table')}.{e.get('key')}, {e.get('evidence')})" for e in ans.entities))
-    if ans.explanation:
-        print(f"\n[结论]\n{ans.explanation}")
-    print(ans.trace.render())
+# ================= 展示(实现迁至 cli_display.py, 此处原名重导出) =================
+def print_answer(ans, max_rows: int = MAX_ROWS):
+    return cli_display.print_answer(ans, max_rows=max_rows)
 
 
 # ================= CLI =================

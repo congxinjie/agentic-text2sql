@@ -65,6 +65,8 @@ INDEX_HTML = ROOT / "demo" / "index.html"
 RUN_EVAL_PY = ROOT / "benchmark" / "run_eval.py"
 PROMPTS_PY = ROOT / "text2sql_demo" / "prompts.py"
 SQL_GUARD_PY = ROOT / "text2sql_demo" / "sql_guard.py"
+LLM_CLIENT_PY = ROOT / "text2sql_demo" / "llm_client.py"
+CLI_DISPLAY_PY = ROOT / "text2sql_demo" / "cli_display.py"
 BIZ_JSON = ROOT / "demo" / "enterprise_biz.json"
 
 # 扫描/遍历时跳过的目录与文件(都是运行期产物、二进制或未入库的本地密钥)
@@ -183,8 +185,9 @@ def check_syntax():
 
 # ---------------- 2. 导入与"无第三方包"断言 ----------------
 
-ALLOWED_EXTRA = {"text2sql", "prompts", "sql_guard", "sql_ast", "sql_plan", "schema_rag",
-                 "db_adapter", "demo", "demo.server", "__main__"}
+ALLOWED_EXTRA = {"text2sql", "prompts", "sql_guard", "llm_client", "cli_display",
+                 "sql_ast", "sql_plan", "schema_rag", "db_adapter", "demo",
+                 "demo.server", "__main__"}
 
 
 def _module_allowed(name: str) -> bool:
@@ -207,13 +210,48 @@ def check_deps():
     if getattr(eng, "validate_sql", None) is not getattr(getattr(eng, "sql_guard", None),
                                                          "validate_sql", None):
         wiring.append("text2sql.validate_sql 不是 sql_guard.validate_sql 的同源重导出")
+    if getattr(eng, "print_table", None) is not getattr(getattr(eng, "cli_display", None),
+                                                        "print_table", None):
+        wiring.append("text2sql.print_table 与 cli_display.print_table 不同源")
+    if getattr(eng, "disp_width", None) is not getattr(getattr(eng, "cli_display", None),
+                                                       "disp_width", None):
+        wiring.append("text2sql.disp_width 与 cli_display.disp_width 不同源")
+    # 关键: monkeypatch text2sql.llm_chat 后, text2sql.llm_json 必须命中该桩, 不能绕过
+    calls = []
+
+    def _fake_chat(system, user, api_key, max_tokens=1500):
+        calls.append((system, user, max_tokens))
+        return '{"ok": true}'
+
+    def _guard_chat(*_a, **_k):
+        raise AssertionError("llm_json 绕过了 text2sql.llm_chat 桩")
+
+    client = getattr(eng, "llm_client", None)
+    orig_chat = getattr(eng, "llm_chat", None)
+    orig_client_chat = getattr(client, "llm_chat", None) if client is not None else None
+    data = None
+    try:
+        eng.llm_chat = _fake_chat
+        if client is not None:
+            client.llm_chat = _guard_chat
+        data = eng.llm_json("sys", "user", "key", max_tokens=7)
+    except Exception as e:
+        wiring.append(f"llm_json 未命中 text2sql.llm_chat 桩: {type(e).__name__}: {e}")
+    finally:
+        if orig_chat is not None:
+            eng.llm_chat = orig_chat
+        if client is not None and orig_client_chat is not None:
+            client.llm_chat = orig_client_chat
+    if data != {"ok": True} or len(calls) != 1:
+        wiring.append("llm_json 未复用 text2sql.llm_chat(桩可能被绕过)")
     for w in wiring:
         print(f"      重导出问题 -> {w}")
     ok = not added and not wiring
     n_local = len({n for n in sys.modules if n.startswith(("demo", "text2sql", "prompts", "sql_guard"))})
     if not ok:
         return False, f"依赖/重导出断言失败 {len(added) + len(wiring)} 处"
-    return True, f"加载引擎与演示层后仅标准库(本地模块 {n_local} 个); prompts/sql_guard 重导出同源"
+    return True, (f"加载引擎与演示层后仅标准库(本地模块 {n_local} 个); "
+                  "prompts/sql_guard/cli_display 重导出同源; llm_json 命中 llm_chat 桩")
 
 
 # ---------------- 3. 引擎解耦断言(无券商域词) ----------------
@@ -272,7 +310,7 @@ def grep_file(path: Path, word_res, label: str):
 def check_decouple():
     hits = []
     # (a) 引擎(含拆分出的 prompts/sql_guard) vs 固定券商域词表
-    for path in (TEXT2SQL_PY, PROMPTS_PY, SQL_GUARD_PY):
+    for path in (TEXT2SQL_PY, PROMPTS_PY, SQL_GUARD_PY, LLM_CLIENT_PY, CLI_DISPLAY_PY):
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if DOMAIN_RE.search(line):
                 hits.append(f"{rel(path)}:{i}: {line.strip()[:120]}")
@@ -283,6 +321,8 @@ def check_decouple():
         for path, label in ((TEXT2SQL_PY, "text2sql_demo/text2sql.py"),
                             (PROMPTS_PY, "text2sql_demo/prompts.py"),
                             (SQL_GUARD_PY, "text2sql_demo/sql_guard.py"),
+                            (LLM_CLIENT_PY, "text2sql_demo/llm_client.py"),
+                            (CLI_DISPLAY_PY, "text2sql_demo/cli_display.py"),
                             (SERVER_PY, "demo/server.py"),
                             (INDEX_HTML, "demo/index.html")):
             hits += grep_file(path, pat, label)
