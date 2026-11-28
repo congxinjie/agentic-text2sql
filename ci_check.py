@@ -3,7 +3,7 @@
 """M11 工程化 CI 自动校验 —— 纯标准库, 零第三方依赖, 零真实 LLM 调用。
 
 用法(在仓库任意目录下都能跑, 所有路径按本文件位置解析, 不依赖 cwd):
-    python3 ci_check.py                      # 跑全部 12 项检查, 逐项打印 OK/FAIL
+    python3 ci_check.py                      # 跑全部 16 项检查, 逐项打印 OK/FAIL
     python3 ci_check.py --only deps          # 只跑某一项(CI 里每步只跑一项, 便于定位)
     python3 ci_check.py --only deps,judge    # 跑多指定项
     python3 ci_check.py --list               # 列出检查项 id
@@ -11,7 +11,7 @@
 
 退出码: 全部通过 = 0; 任一 FAIL = 1。
 
-15 项检查与 M11 工作流步骤一一对应:
+16 项检查与 M11 工作流步骤一一对应:
     1 syntax       语法编译            所有 *.py 逐个 compile()
     2 deps         导入与无第三方包断言  加载引擎与演示层后 sys.modules 只多出标准库
     3 decouple     引擎解耦断言        引擎/演示层不出现券商域词(词表 + enterprise_biz.json 抽取)
@@ -26,7 +26,8 @@
     12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词
     13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
     14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端 POST 流式/新话题钩子 + 访问日志脱敏 + Streamlit 图表/下载
-    15 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)
+    15 concurrency  多线程并发隔离断言  同一 QueryAgent 双线程 run: trace/SQL/on_stage 互不串扰; 总耗时 < 0.35s(未被全局锁串行化)
+    16 db-adapter   数据库适配层断言    默认 SQLite 委托原实现(meta/schema/执行一致); 注入自定义 adapter 生效; RAG 按表 schema 经 adapter 且不直连 sqlite3(正/负对照); 非 SQLite 串明确拒绝(负对照)
 
 为什么这些能进 CI: 它们都不需要 enterprise.db(大表不入库)、不需要 API 密钥、不需要联网。
 评测(run_eval.py)与边界用例(run_edge_cases.py)刻意不在 CI 内 —— 见 README 的"CI / 自动校验"一节。
@@ -481,7 +482,6 @@ def check_sse():
         agent = srv.DemoQueryAgent(str(db), "ci-stub-key", verbose=False, sample_rows=0)
         server = srv.ThreadingHTTPServer(("127.0.0.1", port), srv.Handler)
         server.agent = agent
-        server.agent_lock = threading.Lock()
         server.db_path = db
         server.biz_context_file = None
         server.index_html = INDEX_HTML.read_bytes()
@@ -1091,6 +1091,121 @@ def check_decompose():
     return True, "2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)"
 
 
+def check_concurrency():
+    """M14: 同一个 QueryAgent 双线程并发 —— 运行态互不串扰, 且没有被全局锁串行化。"""
+    mod = get_engine()
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="ci_conc_") as tmp:
+        db = Path(tmp) / "synth.db"
+        build_synth_db(db)
+        agent = mod.QueryAgent(str(db), "ci-stub-key", verbose=False, sample_rows=0)
+        orig_chat = mod.llm_chat
+        orig_understand = mod.QueryAgent._understand
+        events = {"t1": [], "t2": []}
+        guard = threading.Lock()
+
+        def current_region():
+            return "华东" if threading.current_thread().name == "t1" else "华南"
+
+        def fake_chat(system, user, api_key, max_tokens=1500):
+            region = current_region()
+            if "问题理解器" in system:
+                return json.dumps({
+                    "answerable": True, "summary": region + "客户数", "intent": "查询",
+                    "metrics": ["客户数"], "dimensions": [], "filters": ["region"],
+                    "time_range": "", "missing": [], "question_specificity": "clear",
+                }, ensure_ascii=False)
+            if "检索器" in system:
+                return json.dumps({"tables": [{"table": "customers",
+                                               "columns": ["cust_id", "region"]}]},
+                                  ensure_ascii=False)
+            if "查询计划器" in system:
+                return json.dumps({
+                    "summary": region + "客户数", "tables": ["customers"],
+                    "filters": [{"field": "region", "op": "=", "value": region}],
+                    "aggregations": [{"func": "COUNT", "field": "*", "alias": "客户数"}],
+                    "group_by": [], "order_by": [], "limit": None,
+                    "steps": ["筛" + region, "计数"],
+                    "output_columns": [{"name": "客户数"}],
+                }, ensure_ascii=False)
+            if "结论解释器" in system:
+                return region + "客户数结论"
+            # 生成 SQL / 修复 SQL
+            return ("SELECT COUNT(*) AS 客户数 FROM customers WHERE region = "
+                    + chr(39) + region + chr(39))
+
+        def slow_understand(self, question):
+            # 线程 1 按要求 sleep 0.2s; 线程 2 也走同一慢路径 —— 否则串行实现总耗时约 0.2s,
+            # 用 <0.35s 阈值无法区分"真并发"与"被全局锁串行化"(串行下界 0.4s)。
+            time.sleep(0.2)
+            return orig_understand(self, question)
+
+        mod.llm_chat = fake_chat
+        mod.QueryAgent._understand = slow_understand
+        results, errors = {}, {}
+
+        def work(name):
+            def on_stage(stage, status, detail=""):
+                with guard:
+                    events[name].append((stage, status, detail))
+            try:
+                results[name] = agent.run("华东和华南地区分别有多少客户?",
+                                          clarify=False, on_stage=on_stage)
+            except Exception as e:
+                errors[name] = e
+
+        t1 = threading.Thread(target=work, args=("t1",), name="t1")
+        t2 = threading.Thread(target=work, args=("t2",), name="t2")
+        started = time.time()
+        try:
+            t1.start()
+            t2.start()
+            t1.join(30)
+            t2.join(30)
+        finally:
+            mod.llm_chat = orig_chat
+            mod.QueryAgent._understand = orig_understand
+        elapsed = time.time() - started
+
+        for name in ("t1", "t2"):
+            if name in errors:
+                problems.append(f"{name} 并发 run 异常: {type(errors[name]).__name__}: {errors[name]}")
+        if not problems:
+            a1, a2 = results["t1"], results["t2"]
+            if a1.trace is a2.trace:
+                problems.append("两个线程的 Answer.trace 是同一对象(运行态串扰)")
+            if a1.sql == a2.sql:
+                problems.append(f"两个线程的 SQL 未按线程隔离: {a1.sql}")
+            for name, ans, region, other, want_rows in (
+                    ("t1", a1, "华东", "华南", [[2]]),
+                    ("t2", a2, "华南", "华东", [[1]])):
+                if region not in (ans.sql or ""):
+                    problems.append(f"{name} SQL 串扰: {ans.sql}")
+                if [list(r) for r in (ans.rows or [])] != want_rows:
+                    problems.append(f"{name} 结果串扰: {ans.rows!r}")
+                detail_text = " ".join(str(e.detail) for e in ans.trace.entries)
+                if region not in detail_text or other in detail_text:
+                    problems.append(f"{name} trace 串扰: {detail_text[:120]}")
+                ev_text = " ".join(str(d) for _s, _t, d in events[name])
+                if region not in ev_text or other in ev_text:
+                    problems.append(f"{name} on_stage 事件串扰: {ev_text[:120]}")
+                if not any(st == "理解问题" and status == "OK"
+                           for st, status, _d in events[name]):
+                    problems.append(f"{name} on_stage 缺少理解问题 OK 事件")
+            if not isinstance(agent.trace, mod.Trace):
+                problems.append("单线程外部访问 agent.trace 的兼容性被破坏")
+            if agent.trace is a1.trace or agent.trace is a2.trace:
+                problems.append("主线程 agent.trace 被子线程覆盖")
+        if elapsed >= 0.35:
+            problems.append(f"两线程总耗时 {elapsed:.2f}s >= 0.35s, 疑似被串行阻塞")
+    if problems:
+        for p in problems:
+            print(f"      {p}")
+        return False, f"并发隔离断言失败 {len(problems)} 处"
+    return True, (f"同一 QueryAgent 双线程并发: trace/SQL/on_stage 互不串扰; "
+                  f"总耗时 {elapsed:.2f}s < 0.35s(未被串行化)")
+
+
 def check_ui():
     """交互层断言: 图表 SVG/CSV 导出生成 + 前端钩子 + Streamlit 图表/下载。"""
     srv = get_server_module()
@@ -1118,6 +1233,8 @@ def check_ui():
             problems.append(f"server.py 缺少: {kw}")
     if 'b"0\\r\\n\\r\\n"' not in srv_src:
         problems.append("server.py 未发送 chunked 终止块 b\"0\\r\\n\\r\\n\"")
+    if "agent_lock" in srv_src:
+        problems.append("server.py 仍引用全局 agent_lock(会把并发问答串行化)")
     mlog = re.search(r"def log_message\(self, fmt, \*args\):(.*?)(?=\n    def |\nclass |\Z)",
                      srv_src, re.S)
     log_body = mlog.group(1) if mlog else ""
@@ -1321,6 +1438,7 @@ CHECKS = [
     ("query-plan", "查询计划与索引断言", check_query_plan),
     ("schema-rag", "RAG schema linking 召回断言", check_schema_rag),
     ("decompose", "任务分解(agentic 多步)断言", check_decompose),
+    ("concurrency", "多线程并发隔离断言", check_concurrency),
     ("ui", "交互层(图表/导出)断言", check_ui),
     ("db-adapter", "数据库适配层断言", check_db_adapter),
 ]

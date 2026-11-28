@@ -43,6 +43,7 @@ import sql_plan
 import db_adapter
 import schema_rag
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -538,6 +539,7 @@ class Answer:
     entities: list = field(default_factory=list)
     entities_covered: bool = False
     query_plan: dict = field(default_factory=dict)  # 执行计划分析(全表扫描/索引命中)
+    plan: dict = field(default_factory=dict)  # 本次生成的查询计划(结构化, 供演示层直接展示)
     rag_tables: list = field(default_factory=list)  # RAG 召回的 schema 表
     decomposed: bool = False  # 是否走了任务分解(agentic 多步)
     sub_answers: list = field(default_factory=list)  # 子问题各自的 SQL/结果
@@ -644,6 +646,10 @@ class QueryAgent:
         self.db_path = db_path
         self.api_key = api_key
         self.verbose = verbose
+        # M14: 每次 run 的可变状态(trace/_stage_idx/_query_plan/_rag_tables/on_stage)放线程局部,
+        # 使同一个 QueryAgent 可被多线程并发调用; 单线程下仍可用原属性名直接访问(100% 向后兼容)。
+        self._local = threading.local()
+        self._on_stage_default = on_stage
         # 业务语义上下文: 默认使用老营销库语义 BUSINESS_DESC; 显式传入可覆盖, 用于接入其它 schema(不判核心逻辑)
         self.biz_context = biz_context if biz_context else BUSINESS_DESC
         # M3.7: 生成 SQL 阶段的关键词触发 few-shot 提示(机制通用, 内容由调用方注入, 券商口径不硬编码进引擎)
@@ -687,6 +693,59 @@ class QueryAgent:
         LOG.info("引擎初始化: 库=%s 表=%s 样例数据行数=%d 受限字段数=%d 模型=%s",
                  Path(db_path).name, ",".join(sorted(self.meta)), self.sample_rows,
                  len(self.sensitive_columns), MODEL)
+
+    # ---- M14: 运行态(线程局部; 单线程下与原来的实例属性完全同名同语义) ----
+    @property
+    def trace(self) -> "Trace":
+        t = getattr(self._local, "trace", None)
+        if t is None:
+            t = Trace()
+            self._local.trace = t
+        return t
+
+    @trace.setter
+    def trace(self, value):
+        self._local.trace = value
+
+    @property
+    def _stage_idx(self) -> int:
+        return getattr(self._local, "stage_idx", 0)
+
+    @_stage_idx.setter
+    def _stage_idx(self, value):
+        self._local.stage_idx = int(value)
+
+    @property
+    def _query_plan(self) -> dict:
+        p = getattr(self._local, "query_plan", None)
+        if p is None:
+            p = {}
+            self._local.query_plan = p
+        return p
+
+    @_query_plan.setter
+    def _query_plan(self, value):
+        self._local.query_plan = value
+
+    @property
+    def _rag_tables(self) -> list:
+        t = getattr(self._local, "rag_tables", None)
+        if t is None:
+            t = []
+            self._local.rag_tables = t
+        return t
+
+    @_rag_tables.setter
+    def _rag_tables(self, value):
+        self._local.rag_tables = value
+
+    @property
+    def on_stage(self):
+        return getattr(self._local, "on_stage", self._on_stage_default)
+
+    @on_stage.setter
+    def on_stage(self, value):
+        self._local.on_stage = value
 
     # ---- 基础设施 ----
     def _log(self, msg: str):
@@ -1553,7 +1612,8 @@ class QueryAgent:
             headers=list(last.headers), rows=list(last.rows), truncated=bool(last.truncated),
             trace=self.trace, intent=last.intent,
             entities=list(last.entities), entities_covered=bool(last.entities_covered),
-            query_plan=dict(last.query_plan or {}), rag_tables=list(last.rag_tables or []),
+            query_plan=dict(last.query_plan or {}), plan=dict(last.plan or {}),
+            rag_tables=list(last.rag_tables or []),
             decomposed=True,
             sub_answers=[{"question": a.question, "sql": a.sql, "headers": list(a.headers),
                           "rows": list(a.rows[:20]), "error": a.error} for a in sub_ans])
@@ -1660,6 +1720,7 @@ class QueryAgent:
                 self._stage("识别实体", "OK", f"实体: {_ents}")
             # 5 生成 SQL(M6: 输出列契约程序化兜底后再生成)
             plan = self._enforce_output_contract(u, plan)
+            ans.plan = dict(plan)
             raw_sql = self._safe_stage("生成SQL", self._generate_sql, u, r, plan, issues)
         except STAGE_ERRORS as e:
             ans.error = f"查询规划阶段失败: {e}"

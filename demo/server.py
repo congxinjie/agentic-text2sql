@@ -43,7 +43,6 @@ import inspect
 import json
 import os
 import sys
-import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,6 +70,15 @@ class DemoQueryAgent(QueryAgent):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.last_plan = None
+
+    # M14: 与 QueryAgent 的运行态一样放线程局部, 并发请求互不覆盖。
+    @property
+    def last_plan(self):
+        return getattr(self._local, "last_plan", None)
+
+    @last_plan.setter
+    def last_plan(self, value):
+        self._local.last_plan = value
 
     def _plan(self, u, r):
         plan = super()._plan(u, r)
@@ -253,7 +261,8 @@ def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, cont
                     + "【本轮】" + question)
     ans = agent.run(question, clarify=clarify, on_stage=on_stage)
     elapsed_s = round(time.time() - t0, 2)
-    plan = getattr(agent, "last_plan", None)
+    # M14: Answer.plan 是本线程内的确定结果; last_plan 仅作旧适配器的兜底。
+    plan = getattr(ans, "plan", None) or getattr(agent, "last_plan", None)
     return {
         "question": orig_question,
         "answerable": ans.answerable,
@@ -329,21 +338,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _ask(self, question: str, clarify: bool, context=None) -> dict:
-        with self.server.agent_lock:
-            try:
-                payload = run_ask(self.server.agent, question, clarify, context=context)
-                payload["ok"] = True
-                # M9: 只记长度/行数/耗时/状态, 不记问题正文与结果数据
-                LOG.info("[演示问答] 问题长度=%d clarify=%s 耗时=%.2fs 可答=%s 结果行数=%d 有错误=%s",
-                         len(question), clarify, payload["elapsed_s"], payload["answerable"],
-                         len(payload.get("rows") or []), bool(payload.get("error")))
-                return payload
-            except Exception as e:  # 服务端兜底: 前端只拿到可读错误, 不泄漏密钥
-                LOG.error("[演示问答异常] 问题长度=%d 类型=%s 消息=%s",
-                          len(question), type(e).__name__, str(e)[:160])
-                traceback.print_exc(file=sys.stderr)
-                return {"ok": False, "question": question,
-                        "error": f"{type(e).__name__}: {e}"}
+        # M14: 不再持全局锁 —— QueryAgent 的运行态已线程局部化, SQLite 每次查询独立只读连接。
+        try:
+            payload = run_ask(self.server.agent, question, clarify, context=context)
+            payload["ok"] = True
+            # M9: 只记长度/行数/耗时/状态, 不记问题正文与结果数据
+            LOG.info("[演示问答] 问题长度=%d clarify=%s 耗时=%.2fs 可答=%s 结果行数=%d 有错误=%s",
+                     len(question), clarify, payload["elapsed_s"], payload["answerable"],
+                     len(payload.get("rows") or []), bool(payload.get("error")))
+            return payload
+        except Exception as e:  # 服务端兜底: 前端只拿到可读错误, 不泄漏密钥
+            LOG.error("[演示问答异常] 问题长度=%d 类型=%s 消息=%s",
+                      len(question), type(e).__name__, str(e)[:160])
+            traceback.print_exc(file=sys.stderr)
+            return {"ok": False, "question": question,
+                    "error": f"{type(e).__name__}: {e}"}
 
     # ---- M10: SSE 流式问答(text/event-stream, 纯标准库) ----
     def _sse_open(self):
@@ -373,8 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         """流式问答: 每个阶段到达即推一条事件, 最后推终止事件(内含与 /api/ask 相同的完整结果)。"""
         self._sse_open()
         try:
-            with self.server.agent_lock:
-                done = run_ask_stream(self.server.agent, question, clarify, self._sse_send, context=context)
+            done = run_ask_stream(self.server.agent, question, clarify, self._sse_send, context=context)
             payload = done["result"]
             # M9 红线: 只记长度/行数/耗时/状态, 不记问题正文与结果数据
             LOG.info("[演示流式问答] 问题长度=%d clarify=%s 耗时=%.2fs 阶段事件数=%d 可答=%s 结果行数=%d 有错误=%s",
@@ -544,7 +552,6 @@ def main(argv=None):
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.agent = agent
-    server.agent_lock = threading.Lock()
     server.db_path = db_display
     server.biz_context_file = biz_file
     server.index_html = index_html
