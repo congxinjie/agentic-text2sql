@@ -159,9 +159,11 @@ def _at(toks, i, up):
     return i < len(toks) and toks[i].kind == "keyword" and toks[i].up == up
 
 
-def parse_statement(sql):
+def parse_statement(sql, _inherited_ctes=None):
     toks = tokenize(sql) if isinstance(sql, str) else list(sql)
     stmt = Statement()
+    # 嵌套子查询可引用外层 CTE 名: 继承进来的名字只用于"不当成真实表", 不写回外层 Statement。
+    stmt.ctes = list(_inherited_ctes or [])
     i = 0
     if _at(toks, i, "EXPLAIN"):
         i += 1
@@ -194,11 +196,9 @@ def parse_statement(sql):
     if i >= len(toks):
         raise SqlParseError("SQL 为空")
     t = toks[i]
-    if t.kind == "keyword" and t.up == "SELECT":
+    if t.kind == "keyword" and t.up in ("SELECT", "VALUES"):
         stmt.kind, stmt.read_only = "select", True
-        _parse_select(toks[i + 1:], stmt)
-    elif t.kind == "keyword" and t.up == "VALUES":
-        stmt.kind, stmt.read_only = "select", True
+        _parse_select(toks[i:], stmt)
     elif t.kind == "keyword" and t.up in ("DELETE", "UPDATE", "INSERT", "REPLACE"):
         stmt.kind = "write"
     else:
@@ -206,24 +206,155 @@ def parse_statement(sql):
     return stmt
 
 
+_SET_OPS = ("UNION", "INTERSECT", "EXCEPT")
+
+
+def _split_setops(toks):
+    """按顶层集合操作符拆分分支; 括号内的 UNION 等不拆, 留给子查询递归处理。"""
+    out, cur, depth, after_op = [], [], 0, False
+    for t in toks:
+        if t.text == "(":
+            depth += 1
+        elif t.text == ")":
+            depth -= 1
+        if after_op:
+            after_op = False
+            if t.kind == "keyword" and t.up in ("ALL", "DISTINCT"):
+                continue
+        if depth == 0 and t.kind == "keyword" and t.up in _SET_OPS:
+            out.append(cur)
+            cur = []
+            after_op = True
+            continue
+        cur.append(t)
+    out.append(cur)
+    return out
+
+
 def _parse_select(toks, stmt):
+    """解析一条 SELECT/VALUES(含 UNION/INTERSECT/EXCEPT 复合查询)。
+
+    每个分支必须本身是只读 SELECT/VALUES; 分支的 tables/refs 去重保序合并,
+    输出列(items)取第一个分支, LIMIT 取最后一个声明了 LIMIT 的分支。
+    """
+    branches = _split_setops(toks)
+    if len(branches) == 1:
+        _parse_branch(branches[0], stmt)
+        return
+    tables, refs, first_items, limit = [], [], None, None
+    for br in branches:
+        sub = Statement(ctes=list(stmt.ctes))
+        _parse_branch(br, sub)
+        if sub.kind != "select" or not sub.read_only:
+            raise SqlParseError("集合操作分支不是只读 SELECT")
+        _qualify_single_table(sub)
+        if first_items is None:
+            first_items = sub.items
+        for t in sub.tables:
+            if t not in tables:
+                tables.append(t)
+        refs.extend(sub.refs)
+        if sub.limit is not None:
+            limit = sub.limit
+    stmt.tables = tables
+    stmt.items = first_items or []
+    stmt.refs = _dedup(refs)
+    stmt.limit = limit
+
+
+def _parse_branch(toks, stmt):
+    if not toks:
+        raise SqlParseError("集合操作分支为空")
+    t = toks[0]
+    if t.kind == "keyword" and t.up == "SELECT":
+        stmt.kind, stmt.read_only = "select", True
+        _parse_select_branch(toks[1:], stmt)
+    elif t.kind == "keyword" and t.up == "VALUES":
+        stmt.kind, stmt.read_only = "select", True
+    elif t.kind == "keyword" and t.up == "WITH":
+        sub = parse_statement(toks, list(stmt.ctes))
+        if sub.kind != "select" or not sub.read_only:
+            raise SqlParseError("集合操作分支不是只读 SELECT")
+        stmt.kind, stmt.read_only = "select", True
+        stmt.ctes = list(sub.ctes)
+        stmt.tables = list(sub.tables)
+        stmt.items = list(sub.items)
+        stmt.refs = list(sub.refs)
+        stmt.limit = sub.limit
+    else:
+        raise SqlParseError("集合操作分支不是只读 SELECT/VALUES: " + t.text)
+
+
+def _parse_select_branch(toks, stmt):
     cl = _split_clauses(toks)
     head = cl.pop("SELECT", [])
     if head and head[0].kind == "keyword" and head[0].up in ("DISTINCT", "ALL"):
         head = head[1:]
-    tables, alias = _from(cl.get("FROM", []), stmt.ctes)
+    tables, alias, from_refs = _from(cl.get("FROM", []), stmt.ctes)
     stmt.tables = tables
     items = _items(head, alias, stmt.ctes)
     stmt.items = items
-    refs = []
+    refs = list(from_refs)
     for it in items:
         refs.extend(it.refs)
     for key in ("WHERE", "HAVING", "GROUP", "ORDER", "ON"):
         refs.extend(_refs(cl.get(key, []), alias, stmt.ctes))
     stmt.refs = _dedup(refs)
+    # 嵌套子查询: SELECT 列表 / WHERE / HAVING / GROUP / ORDER。
+    # FROM/ON/JOIN 里的子查询已在 _from 内递归解析并合并, 这里不重复扫描。
+    for part in (head, cl.get("WHERE", []), cl.get("HAVING", []),
+                 cl.get("GROUP", []), cl.get("ORDER", [])):
+        sub_tables, sub_refs = _collect_subqueries(part, stmt.ctes)
+        for t in sub_tables:
+            if t not in stmt.tables:
+                stmt.tables.append(t)
+        if sub_refs:
+            stmt.refs = _dedup(stmt.refs + sub_refs)
     lim = cl.get("LIMIT", [])
     if lim and lim[0].kind == "number":
         stmt.limit = int(lim[0].text)
+
+
+def _qualify_single_table(stmt):
+    """子查询只有一张真实表时, 把未限定列名落到该表上, 供上层做真实列校验。
+
+    多表时保持 (None, 列) 原样(不猜归属); 只引用 CTE 时没有真实表可落;
+    输出列别名(GROUP/ORDER/HAVING 可引用)不参与列校验。
+    """
+    if len(stmt.tables) != 1 or stmt.ctes:
+        return
+    tname = stmt.tables[0]
+    aliases = {it.alias.lower() for it in stmt.items if it.alias}
+    stmt.refs = [(tname, c) if tbl is None and c.lower() not in aliases else (tbl, c)
+                 for tbl, c in stmt.refs]
+
+
+def _collect_subqueries(toks, ctes):
+    """递归解析括号内以 SELECT/WITH 开头的子查询, 返回 (tables, refs)。
+
+    整段括号一次跳过, 更深的子查询由 parse_statement 内部继续递归。
+    """
+    tables, refs = [], []
+    cset = {c.lower() for c in ctes}
+    i, n = 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if t.text == "(":
+            j = _match_paren(toks, i)
+            nxt = toks[i + 1] if i + 1 < n else None
+            if nxt is not None and nxt.kind == "keyword" and nxt.up in ("SELECT", "WITH"):
+                sub = parse_statement(toks[i + 1:j], list(ctes))
+                if sub.kind != "select" or not sub.read_only:
+                    raise SqlParseError("子查询不是只读 SELECT")
+                _qualify_single_table(sub)
+                for x in sub.tables:
+                    if x.lower() not in cset and x not in tables:
+                        tables.append(x)
+                refs.extend(sub.refs)
+                i = j + 1
+                continue
+        i += 1
+    return tables, refs
 
 
 def _items(toks, alias, ctes):
@@ -270,57 +401,63 @@ def _dedup(refs):
 
 
 def _from(toks, ctes):
-    tables, alias = [], {}
+    tables, alias, refs = [], {}, []
     cset = {c.lower() for c in ctes}
-    expect, just_table, i = True, False, 0
+    expect, just_table, derived, i = True, False, False, 0
     while i < len(toks):
         t = toks[i]
         if t.text == "(":
             j = _match_paren(toks, i)
-            if i + 1 < len(toks) and toks[i + 1].kind == "keyword" and toks[i + 1].up in ("SELECT", "WITH"):
-                sub = parse_statement(toks[i + 1:j])
-                if sub.kind != "select":
+            nxt = toks[i + 1] if i + 1 < len(toks) else None
+            if nxt is not None and nxt.kind == "keyword" and nxt.up in ("SELECT", "WITH"):
+                sub = parse_statement(toks[i + 1:j], list(ctes))
+                if sub.kind != "select" or not sub.read_only:
                     raise SqlParseError("FROM 子查询不是只读 SELECT")
+                _qualify_single_table(sub)
                 for x in sub.tables:
                     if x.lower() not in cset and x not in tables:
                         tables.append(x)
+                refs.extend(sub.refs)
             i = j + 1
-            expect, just_table = False, True
+            expect, just_table, derived = False, True, True
             continue
         if t.kind == "keyword" and t.up in ("FROM", "JOIN", "NATURAL"):
-            expect, just_table = True, False
+            expect, just_table, derived = True, False, False
             i += 1
             continue
         if t.kind == "keyword" and t.up == "AS" and just_table:
             i += 1
             if i < len(toks) and toks[i].kind == "ident":
-                alias[toks[i].text.lower()] = tables[-1] if tables else ""
+                # 派生表别名不登记成"指向某张内层表"的别名: 避免把内层表误当外层表校验列。
+                if not derived:
+                    alias[toks[i].text.lower()] = tables[-1] if tables else ""
                 i += 1
-            just_table = False
+            just_table, derived = False, False
             continue
         if t.kind == "keyword" and t.up in ("LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "USING", "AS"):
-            just_table = False
+            just_table, derived = False, False
             i += 1
             continue
         if t.text == ",":
-            expect, just_table = True, False
+            expect, just_table, derived = True, False, False
             i += 1
             continue
         if expect and t.kind == "ident":
             name = t.text
             if name.lower() not in cset:
                 tables.append(name)
-            expect, just_table = False, True
+            expect, just_table, derived = False, True, False
             i += 1
             continue
         if just_table and t.kind == "ident":
-            alias[t.text.lower()] = tables[-1] if tables else ""
-            just_table = False
+            if not derived:
+                alias[t.text.lower()] = tables[-1] if tables else ""
+            just_table, derived = False, False
             i += 1
             continue
-        just_table = False
+        just_table, derived = False, False
         i += 1
-    return tables, alias
+    return tables, alias, refs
 
 
 def _refs(toks, alias, ctes):
@@ -328,6 +465,12 @@ def _refs(toks, alias, ctes):
     cset = {c.lower() for c in ctes}
     while i < n:
         t = toks[i]
+        if t.text == "(":
+            # 子查询整体跳过: 内层表/列由子查询自己解析并合并, 避免把内层表名当外层列。
+            nxt = toks[i + 1] if i + 1 < n else None
+            if nxt is not None and nxt.kind == "keyword" and nxt.up in ("SELECT", "WITH"):
+                i = _match_paren(toks, i) + 1
+                continue
         if t.kind == "ident":
             nxt = toks[i + 1] if i + 1 < n else None
             if nxt and nxt.text == ".":

@@ -1381,6 +1381,7 @@ class QueryAgent:
                            user, self.api_key, max_tokens=2800)
         cleaned = validate_sql(new_sql)
         self._reject_sensitive(cleaned)
+        self._ast_check(cleaned)
         self._stage(stage_title, "WARN", f"SQL 修复后重试: {cleaned[:160]}…")
         return cleaned
 

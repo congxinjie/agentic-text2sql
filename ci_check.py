@@ -21,7 +21,7 @@
     7 sse          SSE 接口契约冒烟      用合成库起 demo/server.py, 断言 /api/health 200 与阶段/done 事件
     8 privacy      受限字段屏蔽断言      合成库 + 注入敏感列: 样例不外发/SQL 直引与别名拦截/结果掩码, 并含负对照
     9 entities     实体识别与校验断言    注入实体词表: 识别与五项校验通过; 四个负对照(错表/错列/假 explicit/漏识别)均变红
-    10 sql-ast      SQL 编译器前端断言    词法+语句结构 AST: 金标全可解析; 错表/错列/WITH 后写语句负对照均被拦
+    10 sql-ast      SQL 编译器前端断言    词法+语句结构 AST: 金标全可解析; 错表/错列/WITH 后写语句负对照均被拦; UNION 分支/嵌套子查询合并校验; 修复链路补 AST
     11 query-plan   查询计划与索引断言    EXPLAIN QUERY PLAN: 全表扫描/索引搜索/覆盖索引分类 + 引擎接入 + 负对照
     12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词
     13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
@@ -788,11 +788,54 @@ def check_sql_ast():
                 problems.append(f"输出列投影未生效: {_ph} {_pr}")
         except Exception as e:
             problems.append(f"输出列投影异常: {e}")
+
+        # UNION/嵌套子查询: 分支与子查询的表列必须合并校验; 修复链路也要过 AST
+        db2 = Path(tmp) / "ast.db"
+        con = sqlite3.connect(str(db2))
+        con.executescript("CREATE TABLE t1(id INTEGER PRIMARY KEY, v REAL);")
+        con.commit()
+        con.close()
+        agent2 = mod.QueryAgent(str(db2), "ci-stub-key", verbose=False, sample_rows=0)
+        st_union = mod.sql_ast.parse("SELECT id FROM t1 UNION ALL SELECT v FROM t1")
+        if mod.sql_ast.table_names(st_union) != ["t1"] or ("t1", "v") not in mod.sql_ast.column_refs(st_union):
+            problems.append(f"UNION 分支 tables/refs 未合并: "
+                            f"{mod.sql_ast.table_names(st_union)} {mod.sql_ast.column_refs(st_union)}")
+        for sql, tag in (
+            ("SELECT id FROM t1 UNION ALL SELECT v FROM t1", "合法 UNION"),
+            ("SELECT id FROM t1 WHERE id IN (SELECT id FROM t1)", "合法嵌套子查询"),
+        ):
+            try:
+                agent2._ast_check(sql)
+            except ValueError as e:
+                problems.append(f"{tag} 被误拦: {e}")
+        for sql, tag in (
+            ("SELECT id FROM t1 UNION SELECT id FROM nonexistent_table", "UNION 分支错表"),
+            ("SELECT id FROM t1 WHERE EXISTS (SELECT 1 FROM nonexistent_table)", "子查询错表"),
+            ("SELECT id FROM t1 WHERE id IN (SELECT bad_col FROM t1)", "子查询错列"),
+        ):
+            try:
+                agent2._ast_check(sql)
+                problems.append(f"{tag} 未被拦截: {sql}")
+            except ValueError:
+                pass
+        orig_chat = mod.llm_chat
+        mod.llm_chat = lambda *a, **k: "SELECT id FROM nonexistent_table"
+        try:
+            try:
+                agent2._repair_sql("SELECT id FROM t1", ValueError("模拟执行失败"),
+                                   mod.Understanding(), {"summary": "x"})
+                problems.append("修复链路未校验 AST(错表修复 SQL 被放行)")
+            except ValueError:
+                pass
+        finally:
+            mod.llm_chat = orig_chat
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"SQL AST 断言失败 {len(problems)} 处"
-    return True, f"{len(items)} 道金标全可解析; 错表/错列/WITH 后写语句均被拦; 输出列投影裁剪正确"
+    return True, (f"{len(items)} 道金标全可解析; 错表/错列/WITH 后写语句均被拦; "
+                  "UNION 分支与嵌套子查询的表列合并校验(合法正对照不误杀); "
+                  "修复链路补 AST 校验; 输出列投影裁剪正确")
 
 
 def check_schema_rag():
