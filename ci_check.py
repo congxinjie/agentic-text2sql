@@ -23,8 +23,8 @@
     9 entities     实体识别与校验断言    注入实体词表: 识别与五项校验通过; 四个负对照(错表/错列/假 explicit/漏识别)均变红
     10 sql-ast      SQL 编译器前端断言    词法+语句结构 AST: 金标全可解析; 错表/错列/WITH 后写语句负对照均被拦; UNION 分支/嵌套子查询合并校验; 修复链路补 AST
     11 query-plan   查询计划与索引断言    EXPLAIN QUERY PLAN: 全表扫描/索引搜索/覆盖索引分类 + 引擎接入 + 负对照
-    12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词
-    13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)
+    12 schema-rag   RAG schema linking 召回断言  BM25+中文 bigram: 承载表召回/表名直投/top-k/无信号负对照 + 中文分词 + 列名词边界 + 1-hop 邻居
+    13 decompose    任务分解(agentic 多步)断言  桩 LLM: 2 子问题各自执行 + 合成; 单维度分组不误触发; 自定义 adapter 可用; 子问题失败回退单轮(负对照)
     14 ui           交互层断言           图表 SVG(含单列负对照)/CSV 导出 + 前端 POST 流式/新话题钩子 + 访问日志脱敏 + Streamlit 图表/下载
     15 concurrency  多线程并发隔离断言  同一 QueryAgent 双线程 run: trace/SQL/on_stage 互不串扰; 总耗时 < 0.35s(未被全局锁串行化)
     16 db-adapter   数据库适配层断言    默认 SQLite 委托原实现; max_rows 透传; SQLite 超时熔断; 方言提示; AdapterQueryError 触发自修复(非 SQLite); RAG 按表 schema 经 adapter; 非 SQLite 串拒绝
@@ -922,7 +922,7 @@ def check_sql_ast():
 
 
 def check_schema_rag():
-    """RAG schema linking 断言: 合成词表召回金标表 + top-k 约束 + 确定性 + 中文分词 + 负对照。
+    """RAG schema linking 断言: 合成词表召回 + top-k 上限 + 确定性 + 中文分词 + 词边界/1-hop 正负对照。
 
     不依赖 enterprise.db / 不调 LLM —— 用 4 张合成表 + 中文 biz_context 验证
     BM25 + bigram 的召回行为, 与 rag_ablation.py 的离线口径一致。
@@ -976,12 +976,30 @@ def check_schema_rag():
         if t not in toks:
             problems.append(f"中文 bigram 分词缺 {t}: {toks}")
 
+    # 6) 词边界负对照: 短列名 id 不得命中 valid/provider 这类英文单词内部
+    ix2 = R.SchemaIndex({"foo": ["id", "name"]}, "valid provider service")
+    if ix2.select("valid provider", 3):
+        problems.append("列名 id 误命中 valid/provider 内部(无信号问题出现伪召回)")
+    ctx_docs = [d for d in ix2.docs if "valid provider" in d["text"]]
+    if not ctx_docs or "id" in ctx_docs[0]["cols"]:
+        problems.append("biz_context 列名匹配未使用词边界(id 命中 valid/provider)")
+
+    # 7) 1-hop 邻居: 共享 dept_id 的字典表; select 的 top_k 上限保持不变
+    nb_ix = R.SchemaIndex({"a": ["dept_id", "a_val"], "b": ["dept_id", "dept_name"]}, "")
+    nb = nb_ix.neighbors(["a"], limit=2)
+    if "b" not in nb:
+        problems.append(f"1-hop 邻居未召回共享键的字典表: {nb}")
+    if "a" in nb or len(nb) > 2:
+        problems.append(f"neighbors 未排除输入表或超出 limit: {nb}")
+    if len(nb_ix.select("dept_id", top_k=1)) > 1:
+        problems.append("1-hop 改动破坏了 select 的 top_k 上限")
+
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"RAG schema linking 断言失败 {len(problems)} 处"
-    return True, ("BM25 召回承载表/表名直投/top-k 上限/无幻觉表/确定性/中文 bigram/无信号负对照 "
-                  "全部通过(不依赖 enterprise.db)")
+    return True, ("BM25 召回承载表/表名直投/top-k 上限/无幻觉表/确定性/中文 bigram/无信号负对照/"
+                  "列名词边界/1-hop 关联表 全部通过(不依赖 enterprise.db)")
 
 
 def check_query_plan():
@@ -1027,7 +1045,7 @@ def check_query_plan():
 
 
 def check_decompose():
-    """任务分解(agentic 多步)断言: 桩 LLM 下 2 子问题各自执行 + 合成; 子问题失败则回退单轮。"""
+    """任务分解(agentic 多步)断言: 2 子问题各自执行 + 合成; 单维度分组不误触发; 自定义 adapter 复用; 失败回退单轮。"""
     mod = get_engine()
     orig_json, orig_chat = mod.llm_json, mod.llm_chat
     problems = []
@@ -1058,6 +1076,10 @@ def check_decompose():
             db = Path(tmp) / "synth.db"
             build_synth_db(db)
             ag = mod.QueryAgent(str(db), "ci-stub-key", verbose=False, sample_rows=0, decompose_mode="auto")
+            if ag._should_decompose("各地区分别有多少客户?"):
+                problems.append("单维度分组题被误判为需要任务分解(负对照)")
+            if not ag._should_decompose("华东和华南地区分别有多少客户?"):
+                problems.append("并列多地区题未触发任务分解(正对照)")
             ans = ag.run("华东和华南地区分别有多少客户?", clarify=False)
             if not ans.decomposed:
                 problems.append("未触发任务分解")
@@ -1082,13 +1104,48 @@ def check_decompose():
                 problems.append("子问题失败时应回退单轮, 但仍标记 decomposed")
             if not (ans2.sql or "").strip():
                 problems.append("回退后未产出单轮 SQL")
+
+            # 自定义 db_adapter 下, 子问题 Agent 也必须复用同一个适配器(不得回落 SQLite)
+            class DecompFake:
+                name = "decomp-fake"
+                dialect = "postgresql"
+
+                def __init__(self, meta):
+                    self._meta = meta
+                    self.calls = 0
+
+                def table_meta(self):
+                    return self._meta
+
+                def schema_text(self, sample_rows=0, sensitive_columns=None, tables=None):
+                    return "-- decomp-fake schema"
+
+                def run_query(self, sql, max_rows=100):
+                    self.calls += 1
+                    return (["客户数"], [(2,)], False)
+
+                def analyze_plan(self, sql):
+                    return {}
+
+            dfake = DecompFake(mod.get_table_meta(str(db)))
+            mod.llm_json = sj  # 恢复正对照桩(前面 sj2 的"失败查询"子问题不应带到这里)
+            ag3 = mod.QueryAgent("postgresql://ci/decomp", "ci-stub-key", verbose=False,
+                                 db_adapter=dfake, decompose_mode="auto")
+            ans3 = ag3.run("华东和华南地区分别有多少客户?", clarify=False)
+            if not ans3.decomposed:
+                problems.append("自定义 db_adapter 下任务分解未生效(子 Agent 丢失 adapter)")
+            if len(ans3.sub_answers) != 2:
+                problems.append(f"自定义 db_adapter 子问题数不符: {ans3.sub_answers}")
+            if dfake.calls < 2:
+                problems.append(f"自定义 db_adapter 未被子问题使用: calls={dfake.calls}")
     finally:
         mod.llm_json, mod.llm_chat = orig_json, orig_chat
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"任务分解断言失败 {len(problems)} 处"
-    return True, "2 子问题各自执行 + 合成; 子问题失败回退单轮(负对照)"
+    return True, ("2 子问题各自执行 + 合成; 单维度分组不误触发、并列多地区正对照; "
+                  "自定义 db_adapter 下子 Agent 复用适配器; 子问题失败回退单轮(负对照)")
 
 
 def check_concurrency():
@@ -1530,13 +1587,64 @@ def check_db_adapter():
                 problems.append("AdapterQueryError 未进入自动修复阶段")
             if not any("postgresql" in u for u in captured):
                 problems.append("非 SQLite 方言提示词未包含 postgresql")
+
+        # RAG 下 _repair_sql 必须复用 _ctx(): 只给召回表结构 + biz_context, 不泄漏全库 DDL
+        class RagSchemaFake:
+            name = "rag-schema-fake"
+            dialect = "sqlite"
+
+            def table_meta(self):
+                return {"customers": ["cust_id", "region"],
+                        "orders": ["order_id", "amount"]}
+
+            def schema_text(self, sample_rows=0, sensitive_columns=None, tables=None):
+                t = (tables or ["<all>"])[0]
+                return f"CREATE TABLE {t} (-- fake);"
+
+            def run_query(self, sql, max_rows=100):
+                return (["cust_id"], [(1,)], False)
+
+            def analyze_plan(self, sql):
+                return {}
+
+        rag_agent = mod.QueryAgent(str(db), "ci-stub-key", verbose=False,
+                                   db_adapter=RagSchemaFake(),
+                                   biz_context="客户区域: customers 表按 region 统计。",
+                                   retrieve_mode="rag")
+        rag_agent._rag_select("客户区域分布")
+        repair_prompts = []
+        orig_chat6 = mod.llm_chat
+
+        def repair_stub(system, user, api_key, max_tokens=1500):
+            repair_prompts.append(user)
+            return "SELECT cust_id FROM customers"
+
+        mod.llm_chat = repair_stub
+        try:
+            rag_agent._repair_sql("SELECT cust_id FROM customers WHERE bad=1",
+                                  ValueError("no such column: bad"),
+                                  mod.Understanding(summary="客户区域"), {})
+        except Exception as e:
+            problems.append(f"RAG 修复链路异常: {type(e).__name__}: {e}")
+        finally:
+            mod.llm_chat = orig_chat6
+        if not repair_prompts:
+            problems.append("RAG 修复未调用 LLM")
+        else:
+            _rp = repair_prompts[0]
+            if "CREATE TABLE customers" not in _rp:
+                problems.append("RAG 修复提示未包含召回表结构")
+            if "客户区域: customers 表按 region 统计。" not in _rp:
+                problems.append("RAG 修复提示未包含 biz_context")
+            if "CREATE TABLE orders" in _rp:
+                problems.append("RAG 修复提示泄漏了未召回表的 DDL")
     if problems:
         for p in problems:
             print(f"      {p}")
         return False, f"数据库适配层断言失败 {len(problems)} 处"
     return True, ("默认 SQLite 委托原实现; max_rows 透传与 truncated 正确; 超时熔断 <1s; "
                   "dialect 提示仅非 SQLite 注入; AdapterQueryError 触发一次自修复; "
-                  "RAG 按表 schema 经 adapter 且不直连 sqlite3; 非 SQLite 串明确拒绝")
+                  "RAG 修复提示只含召回表+biz_context; 非 SQLite 串明确拒绝")
 
 
 CHECKS = [

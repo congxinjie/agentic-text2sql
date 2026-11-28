@@ -24,6 +24,12 @@ def tokens(text):
     return out
 
 
+def _col_in_text(col, text) -> bool:
+    """列名按标识符词边界匹配, 避免短列名(如 id)误命中 valid/provider 这类单词内部。"""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(str(col))}(?![A-Za-z0-9_])",
+                     str(text), re.I) is not None
+
+
 class SchemaIndex:
     def __init__(self, meta, biz_context="", extra_docs=None):
         self.meta = {str(t).lower(): list(cols) for t, cols in (meta or {}).items()}
@@ -38,6 +44,7 @@ class SchemaIndex:
         self._add_context_docs(biz_context or "")
         for d in (extra_docs or []):
             self._add_doc(d.get("text", ""), d.get("tables") or [], d.get("cols") or [])
+        self._adj = self._build_adjacency(biz_context or "")
         self._build()
 
     def _add_doc(self, text, tables, cols):
@@ -55,12 +62,69 @@ class SchemaIndex:
             low = part.lower()
             tabs, cols = [], []
             for t, cs in self.meta.items():
-                hit = [c for c in cs if c not in self.generic_cols and c in low]
+                hit = [c for c in cs if c not in self.generic_cols and _col_in_text(c, low)]
                 if t in low or hit:
                     tabs.append(t)
                     cols.extend(hit)
             self._add_doc(part, tabs, cols)
 
+    @staticmethod
+    def _link(adj, a, b, weight):
+        if a == b:
+            return
+        adj.setdefault(a, {})
+        adj.setdefault(b, {})
+        adj[a][b] = adj[a].get(b, 0) + weight
+        adj[b][a] = adj[b].get(a, 0) + weight
+
+    def _build_adjacency(self, ctx):
+        """构建表间无向邻接: 共享非通用列(尤其 *_id/*_cd) + biz_context 同段共现。"""
+        adj = {}
+        names = list(self.meta)
+        for i, t1 in enumerate(names):
+            s1 = set(self.meta[t1])
+            for t2 in names[i + 1:]:
+                shared = [c for c in s1 & set(self.meta[t2]) if c not in self.generic_cols]
+                if not shared:
+                    continue
+                weight = 0
+                for c in shared:
+                    lc = str(c).lower()
+                    weight += 3 if lc.endswith(("_id", "_cd")) else 1
+                self._link(adj, t1, t2, weight)
+        for part in re.split(r"[\n;。；]+", ctx):
+            part = part.strip()
+            if not part:
+                continue
+            present = []
+            for t, cs in self.meta.items():
+                if (re.search(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", part, re.I)
+                        or any(c not in self.generic_cols and _col_in_text(c, part) for c in cs)):
+                    present.append(t)
+            for i, t1 in enumerate(present):
+                for t2 in present[i + 1:]:
+                    self._link(adj, t1, t2, 1)
+        return adj
+
+    def neighbors(self, tables, limit=2):
+        """返回已召回表的 1-hop 关联表(不含输入表, 按关联度/表名稳定排序, 最多 limit 张)。"""
+        try:
+            cap = max(0, int(limit))
+        except (TypeError, ValueError):
+            cap = 0
+        base = []
+        for t in (tables or []):
+            key = str(t).lower()
+            if key in self.meta and key not in base:
+                base.append(key)
+        if not base or cap == 0:
+            return []
+        scores = {}
+        for t in base:
+            for nb, w in self._adj.get(t, {}).items():
+                if nb not in base:
+                    scores[nb] = scores.get(nb, 0) + w
+        return [t for t, _w in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]]
 
     def _build(self):
         self.df = {}
@@ -101,7 +165,7 @@ class SchemaIndex:
         for t, cs in self.meta.items():
             if t in lowq:
                 table_score[t] = table_score.get(t, 0.0) + 100.0
-            elif any(c not in self.generic_cols and c in lowq for c in cs):
+            elif any(c not in self.generic_cols and _col_in_text(c, lowq) for c in cs):
                 table_score[t] = table_score.get(t, 0.0) + 30.0
         return table_score
 

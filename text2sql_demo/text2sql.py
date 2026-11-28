@@ -848,7 +848,16 @@ class QueryAgent:
     def _rag_select(self, question: str) -> list:
         if self._rag_index is None:
             return []
-        self._rag_tables = list(self._rag_index.select(question, self.rag_top_k))
+        primary = list(self._rag_index.select(question, self.rag_top_k))
+        tables = list(primary)
+        if primary:
+            # select 仍严格 top_k; 1-hop 关联表单独追加, 总表数不超过 max(top_k, len(primary)+2)。
+            total_cap = max(self.rag_top_k, len(primary) + 2)
+            extra_n = min(2, max(0, total_cap - len(tables)))
+            for t in self._rag_index.neighbors(primary, limit=extra_n):
+                if t not in tables:
+                    tables.append(t)
+        self._rag_tables = tables
         return self._rag_tables
 
     def _adapter_slices_schema(self) -> bool:
@@ -1518,7 +1527,7 @@ class QueryAgent:
         reason = str(problem)
         self._log(f"        [自动修复] {reason}")
         LOG.warning("[自动修复] 阶段=%s 原因=%s", stage_title, reason[:160])
-        user = (f"数据库结构:\n{self.schema}\n\n"
+        user = (f"{self._ctx()}\n\n"
                 f"问题: {u.summary}\n查询计划:\n{json.dumps(plan, ensure_ascii=False)}\n\n"
                 f"SQL 存在问题:\n{sql}\n\n问题描述:\n{reason}\n\n"
                 f"请根据问题描述修正 SQL, 只输出修正后的完整 SQL, 不要解释。")
@@ -1603,11 +1612,15 @@ class QueryAgent:
         if self.decompose_mode != "auto":
             return False
         q = question or ""
-        marks = ("分别", "各自", "对比", "相比", "并且", "同时", "以及")
-        if any(m in q for m in marks) and len(q) >= 12:
-            return True
         if q.count("?") + q.count("？") >= 2:
             return True
+        marks = ("对比", "相比", "并且", "同时", "以及", "各自")
+        if any(m in q for m in marks) and len(q) >= 12:
+            return True
+        # "分别"单独出现不表示多步: 只有同时并列列举(和/与/及/、)才算多实体对比;
+        # "各地区分别有多少客户?" 这类单维度分组仍走单轮 GROUP BY, 避免浪费 LLM 调用。
+        if "分别" in q and len(q) >= 12:
+            return any(sep in q for sep in ("和", "与", "及", "、"))
         return False
 
     def _decompose(self, question: str) -> list:
@@ -1653,7 +1666,7 @@ class QueryAgent:
             caliber_assertions=self.caliber_assertions, sample_rows=self.sample_rows,
             sensitive_columns=self.sensitive_columns, entities=self.entity_vocab,
             retrieve_mode=self.retrieve_mode, rag_top_k=self.rag_top_k,
-            decompose_mode="off")
+            decompose_mode="off", db_adapter=self.adapter)
         sub_ans = []
         for sq in subs_q:
             try:
