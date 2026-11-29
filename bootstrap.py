@@ -564,13 +564,13 @@ def ensure_main_db(py, auto, no_download):
 
 # ============================ 3. 工程自证 ============================
 def run_ci_check(py):
-    """跑仓库自带的 15 项工程自证(零密钥/零数据/零联网)。"""
-    info("执行 python ci_check.py (15 项, 纯标准库, 不联网、不调用 LLM) ...")
+    """跑仓库自带的 16 项工程自证(零密钥/零数据/零联网)。"""
+    info("执行 python ci_check.py (16 项, 纯标准库, 不联网、不调用 LLM) ...")
     say("")
     code, text = run(py + ["ci_check.py"], cwd=REPO_ROOT, timeout=900)
     say("")
     if code == 0:
-        ok("工程自证 15 项全部通过")
+        ok("工程自证 16 项全部通过")
         return True
     bad("工程自证未通过(退出码 {})".format(code))
     return False
