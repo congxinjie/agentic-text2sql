@@ -285,6 +285,7 @@ def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, cont
                   for e in ans.trace.entries],
         "elapsed_s": elapsed_s,
         "model": text2sql.MODEL,
+        "usage": dict(getattr(ans, "usage", {}) or {}),
         "chart_svg": make_chart_svg(ans.headers, ans.rows),
         "csv_url": ("data:text/csv;charset=utf-8," + quote("\ufeff" + make_csv(ans.headers, ans.rows))) if ans.headers else "",
         # M10: 让流式终止事件的 result 与 POST /api/ask 的响应逐字段一致(含 ok)

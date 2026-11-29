@@ -129,10 +129,12 @@ def load_api_key() -> str:
 extract_json = llm_client.extract_json
 
 
-def llm_chat(system: str, user: str, api_key: str, max_tokens: int = 1500) -> str:
+def llm_chat(system: str, user: str, api_key: str, max_tokens: int = 1500,
+             response_format: dict | None = None) -> str:
     """动态读取模块级 BASE_URL/MODEL/LOG, 保持旧版可 monkeypatch/改配置的行为。"""
     return llm_client.llm_chat(system, user, api_key, max_tokens=max_tokens,
-                               base_url=BASE_URL, model=MODEL, logger=LOG)
+                               base_url=BASE_URL, model=MODEL, logger=LOG,
+                               response_format=response_format)
 
 
 def llm_json(system: str, user: str, api_key: str, max_tokens: int = 2000) -> dict:
@@ -219,6 +221,7 @@ class Answer:
     rag_tables: list = field(default_factory=list)  # RAG 召回的 schema 表
     decomposed: bool = False  # 是否走了任务分解(agentic 多步)
     sub_answers: list = field(default_factory=list)  # 子问题各自的 SQL/结果
+    usage: dict = field(default_factory=dict)  # 本次问答 LLM 调用/Token 统计(线程局部汇总)
 
 
 # ================= Agent =================
@@ -1244,13 +1247,21 @@ class QueryAgent:
         prev = self.on_stage
         if on_stage is not None:
             self.on_stage = on_stage
+        llm_client.begin_usage()
+        ans = None
         try:
             if self.decompose_mode == "auto" and self._should_decompose(question):
                 _ans = self._run_decomposed(question)
                 if _ans is not None:
-                    return _ans
-            return self._run(question, clarify)
+                    ans = _ans
+                    return ans
+            ans = self._run(question, clarify)
+            return ans
         finally:
+            # 线程局部汇总; 嵌套的子 Agent 用量已在 end_usage 内并入父级统计。
+            usage = llm_client.end_usage()
+            if ans is not None:
+                ans.usage = usage
             self.on_stage = prev
 
     def _run(self, question: str, clarify: bool = True) -> Answer:

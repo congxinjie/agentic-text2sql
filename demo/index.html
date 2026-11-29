@@ -193,7 +193,10 @@ function render(data) {
   result.classList.remove("hidden");
   const elapsed = data.elapsed_s != null ? `耗时 ${data.elapsed_s}s · 模型 ${esc(data.model || "-")} · 只读库` : "";
   const ctxNote = lastHadContext ? "追问(延续上一轮上下文)" : "新话题(未携带上下文)";
-  $("metaView").textContent = elapsed + (data.intent ? " · 意图 " + data.intent : "") + " · " + ctxNote;
+  const _u = data.usage || {};
+  const usageNote = (_u && _u.total_tokens > 0)
+    ? ` · Token ${_u.total_tokens} (${_u.calls}次调用)` : "";
+  $("metaView").textContent = elapsed + (data.intent ? " · 意图 " + data.intent : "") + " · " + ctxNote + usageNote;
 
   if (data.ok === false) {
     $("answerView").innerHTML = `<div class="fail">请求失败: ${esc(data.error || "未知错误")}</div>`;

@@ -244,6 +244,81 @@ def check_deps():
             client.llm_chat = orig_client_chat
     if data != {"ok": True} or len(calls) != 1:
         wiring.append("llm_json 未复用 text2sql.llm_chat(桩可能被绕过)")
+    if client is not None:
+        # llm_json: 显式支持 response_format 的 chat 必须收到 json_object
+        rf_seen = []
+
+        def _rf_chat(system, user, api_key, max_tokens=1500, response_format=None):
+            rf_seen.append(response_format)
+            return '{"ok": true}'
+
+        try:
+            _rf_data = client.llm_json("sys", "user", "key", chat_fn=_rf_chat)
+        except Exception as e:
+            _rf_data = None
+            wiring.append(f"llm_json response_format 传参异常: {type(e).__name__}: {e}")
+        if _rf_data != {"ok": True} or rf_seen != [{"type": "json_object"}]:
+            wiring.append("llm_json 未向支持 response_format 的 chat 传入 json_object")
+
+        # 4 参桩不得触发 TypeError
+        def _plain_chat(system, user, api_key, max_tokens=1500):
+            return '{"ok": true}'
+
+        try:
+            _plain_data = client.llm_json("sys", "user", "key", chat_fn=_plain_chat)
+        except TypeError as e:
+            _plain_data = None
+            wiring.append(f"llm_json 对 4 参桩触发 TypeError: {e}")
+        if _plain_data != {"ok": True}:
+            wiring.append("llm_json 未兼容 4 参 chat_fn")
+
+        # 接口 400 不支持 response_format -> 自动去掉并重试一次
+        seen_payloads = []
+        state = {"n": 0}
+
+        class _Resp:
+            def __init__(self, body):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return self._body
+
+        def _fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(payload)
+            state["n"] += 1
+            if state["n"] == 1:
+                raise client.urllib.error.HTTPError(req.full_url, 400, "Bad Request", None, None)
+            return _Resp(json.dumps({
+                "choices": [{"message": {"content": "{\"ok\": true}"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            }).encode("utf-8"))
+
+        orig_urlopen = client.urllib.request.urlopen
+        client.begin_usage()
+        out, ustat = None, {}
+        try:
+            client.urllib.request.urlopen = _fake_urlopen
+            out = client.llm_chat("sys", "user", "key",
+                                  response_format={"type": "json_object"})
+        except Exception as e:
+            wiring.append(f"response_format 400 降级失败: {type(e).__name__}: {e}")
+        finally:
+            client.urllib.request.urlopen = orig_urlopen
+            ustat = client.end_usage()
+        if len(seen_payloads) != 2 or "response_format" not in seen_payloads[0] \
+                or "response_format" in seen_payloads[1]:
+            wiring.append(f"response_format 400 未正确降级: {seen_payloads}")
+        if out != '{"ok": true}':
+            wiring.append(f"降级后未成功返回: {out!r}")
+        if ustat.get("calls") != 1 or ustat.get("total_tokens") != 5:
+            wiring.append(f"usage 统计不符: {ustat}")
     for w in wiring:
         print(f"      重导出问题 -> {w}")
     ok = not added and not wiring
@@ -251,7 +326,8 @@ def check_deps():
     if not ok:
         return False, f"依赖/重导出断言失败 {len(added) + len(wiring)} 处"
     return True, (f"加载引擎与演示层后仅标准库(本地模块 {n_local} 个); "
-                  "prompts/sql_guard/cli_display 重导出同源; llm_json 命中 llm_chat 桩")
+                  "prompts/sql_guard/cli_display 重导出同源; llm_json 命中 llm_chat 桩; "
+                  "JSON mode 传参/400 降级/4 参桩兼容/usage 统计通过")
 
 
 # ---------------- 3. 引擎解耦断言(无券商域词) ----------------
@@ -1220,6 +1296,12 @@ def check_concurrency():
 
         def fake_chat(system, user, api_key, max_tokens=1500):
             region = current_region()
+            # 模拟 provider 返回 usage(经公开 record_usage 计入线程局部 sink)
+            mod.llm_client.record_usage({
+                "prompt_tokens": 10 if region == "华东" else 20,
+                "completion_tokens": 1,
+                "total_tokens": 11 if region == "华东" else 21,
+            })
             if "问题理解器" in system:
                 return json.dumps({
                     "answerable": True, "summary": region + "客户数", "intent": "查询",
@@ -1303,6 +1385,14 @@ def check_concurrency():
                 if not any(st == "理解问题" and status == "OK"
                            for st, status, _d in events[name]):
                     problems.append(f"{name} on_stage 缺少理解问题 OK 事件")
+                u = getattr(ans, "usage", None)
+                base = 10 if name == "t1" else 20
+                need = ("calls", "prompt_tokens", "completion_tokens", "total_tokens")
+                if not isinstance(u, dict) or any(k not in u for k in need):
+                    problems.append(f"{name} ans.usage 结构不完整: {u!r}")
+                elif (u["calls"] <= 0 or u["prompt_tokens"] != base * u["calls"]
+                      or u["total_tokens"] != (base + 1) * u["calls"]):
+                    problems.append(f"{name} usage 统计串扰: {u}")
             if not isinstance(agent.trace, mod.Trace):
                 problems.append("单线程外部访问 agent.trace 的兼容性被破坏")
             if agent.trace is a1.trace or agent.trace is a2.trace:
@@ -1313,7 +1403,7 @@ def check_concurrency():
         for p in problems:
             print(f"      {p}")
         return False, f"并发隔离断言失败 {len(problems)} 处"
-    return True, (f"同一 QueryAgent 双线程并发: trace/SQL/on_stage 互不串扰; "
+    return True, (f"同一 QueryAgent 双线程并发: trace/SQL/on_stage/usage 互不串扰; "
                   f"总耗时 {elapsed:.2f}s < 0.35s(未被串行化)")
 
 
