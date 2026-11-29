@@ -1417,13 +1417,24 @@ def check_ui():
         problems.append("make_chart_svg 未生成有效 SVG")
     if srv.make_chart_svg(["a"], [[1]]) != "":
         problems.append("单列不应绘图(负对照)")
+    trend_svg = srv.make_chart_svg(["月份", "金额"], [("2026-01", 10), ("2026-02", 20)],
+                                   intent="趋势")
+    if not (trend_svg.startswith("<svg") and "<polyline" in trend_svg and "<circle" in trend_svg):
+        problems.append("趋势意图未生成折线图")
+    if srv.make_chart_svg(["月份", "金额"], [("2026-01", 10)], intent="趋势") != "":
+        problems.append("趋势意图单点数据应返回空串(负对照)")
+    bar_svg = srv.make_chart_svg(["等级", "客户数"], [["A", 1], ["B", 2]], intent="对比")
+    if "<rect" not in bar_svg or "<polyline" in bar_svg:
+        problems.append("对比意图应保持柱状图(负对照)")
     csv_text = srv.make_csv(["a", "b"], [[1, "x,y"], [2, "q,z"]])
     if (chr(34) + "x,y" + chr(34)) not in csv_text or (chr(34) + "q,z" + chr(34)) not in csv_text:
         problems.append("make_csv 转义失败")
     html = INDEX_HTML.read_text(encoding="utf-8")
     for kw in ("chartWrap", "csvLink", "chart_svg", "csv_url", "lastContext",
                "getReader(", "ReadableStream", "newTopicBtn",
-               'fetch("/api/ask/stream"', "新话题"):
+               'fetch("/api/ask/stream"', "新话题",
+               "clarifyChk", "useDefaultBtn", "pendingClarify",
+               "2025 年哪个月交易金额最高?"):
         if kw not in html:
             problems.append(f"index.html 缺少交互钩子: {kw}")
     m_dom = DOMAIN_RE.search(html)
@@ -1481,7 +1492,7 @@ def check_ui():
         for pr in problems:
             print(f"      {pr}")
         return False, f"交互层断言失败 {len(problems)} 处"
-    return True, ("图表 SVG/CSV 导出生成正确(含单列负对照); 前端流式/新话题钩子齐备; "
+    return True, ("柱状/趋势折线图(含单点负对照)正确; 前端流式/新话题/模糊追问闭环钩子齐备; "
                   "服务端终止块与日志脱敏; app_core 无评测目录依赖且保留 SQL_HINTS 兼容常量; "
                   "followup 拼接与触发条件正确; run_eval 五导出与 enterprise_biz.json 同源")
 

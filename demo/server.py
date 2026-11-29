@@ -211,7 +211,7 @@ def make_csv(headers, rows):
     return "\r\n".join(lines)
 
 
-def make_chart_svg(headers, rows, max_rows=20):
+def make_chart_svg(headers, rows, max_rows=20, intent: str = ""):
     try:
         if not headers or len(headers) < 2 or not rows:
             return ""
@@ -234,6 +234,35 @@ def make_chart_svg(headers, rows, max_rows=20):
                 data.append((str(r[0]), v))
         if len(data) < 2:
             return ""
+        if str(intent or "").strip() == "趋势":
+            W, H = 540, 200
+            left, right, top, bottom = 44.0, 520.0, 22.0, 168.0
+            vals = [v for _, v in data]
+            lo, hi = min(vals), max(vals)
+            if lo == hi:
+                lo, hi = lo - 1.0, hi + 1.0
+            else:
+                pad = (hi - lo) * 0.12
+                lo, hi = lo - pad, hi + pad
+            step = (right - left) / max(1, len(data) - 1)
+            def px(i):
+                return left + step * i
+            def py(v):
+                return bottom - (v - lo) / (hi - lo) * (bottom - top)
+            pts = " ".join(f"{px(i):.1f},{py(v):.1f}" for i, (_l, v) in enumerate(data))
+            parts = [f"<svg viewBox=\"0 0 {W} {H}\" width=\"100%\" role=\"img\">"]
+            parts.append(f"<polyline points=\"{pts}\" fill=\"none\" "
+                         f"stroke=\"#2f54eb\" stroke-width=\"2\"/>")
+            for i, (label, v) in enumerate(data):
+                x, y = px(i), py(v)
+                lab = label if len(label) <= 10 else label[:10] + "…"
+                parts.append(f"<circle cx=\"{x:.1f}\" cy=\"{y:.1f}\" r=\"3\" fill=\"#2f54eb\"/>")
+                parts.append(f"<text x=\"{x:.1f}\" y=\"{y - 6:.1f}\" font-size=\"10\" "
+                             f"fill=\"#1f2430\" text-anchor=\"middle\">{v:,.2f}</text>")
+                parts.append(f"<text x=\"{x:.1f}\" y=\"190\" font-size=\"10\" "
+                             f"fill=\"#6b7280\" text-anchor=\"middle\">{_esc(lab)}</text>")
+            parts.append("</svg>")
+            return "".join(parts)
         mx = max(abs(v) for _, v in data) or 1.0
         lh = 20
         H = 8 + lh * len(data)
@@ -286,7 +315,7 @@ def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, cont
         "elapsed_s": elapsed_s,
         "model": text2sql.MODEL,
         "usage": dict(getattr(ans, "usage", {}) or {}),
-        "chart_svg": make_chart_svg(ans.headers, ans.rows),
+        "chart_svg": make_chart_svg(ans.headers, ans.rows, intent=getattr(ans, "intent", "")),
         "csv_url": ("data:text/csv;charset=utf-8," + quote("\ufeff" + make_csv(ans.headers, ans.rows))) if ans.headers else "",
         # M10: 让流式终止事件的 result 与 POST /api/ask 的响应逐字段一致(含 ok)
         "ok": True,
