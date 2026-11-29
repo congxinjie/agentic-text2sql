@@ -448,6 +448,7 @@ class Handler(BaseHTTPRequestHandler):
                 "readonly": True,
                 "sample_rows": self.server.agent.sample_rows,
                 "sensitive_columns": self.server.agent.sensitive_columns,
+                "fast_path": bool(getattr(self.server.agent, "fast_path", False)),
             })
         if parsed.path in ("/api/ask", "/api/ask/stream"):
             qs = parse_qs(parsed.query)
@@ -518,6 +519,8 @@ def main(argv=None):
                     help="每表拼进 schema 的样例数据行数(默认 0 = 不发样例数据; 显式 2 可恢复历史口径)")
     ap.add_argument("--offline", action="store_true",
                     help="离线演示模式: 无 LLM_API_KEY 也能起服务(仅界面/健康检查; 提问立即报错)")
+    ap.add_argument("--fast", action="store_true",
+                    help="Fast Path: 候选表已确定时跳过检索阶段 LLM 往返(默认关闭)")
     ap.add_argument("--log-level", default=os.environ.get("TEXT2SQL_LOG_LEVEL", "INFO"),
                     help="日志级别 DEBUG/INFO/WARNING/ERROR(默认 INFO)")
     args = ap.parse_args(argv)
@@ -573,7 +576,8 @@ def main(argv=None):
                            sensitive_columns=sensitive_columns,
                            entities=entities,
                            sample_rows=args.sample_rows,
-                           db_adapter=adapter)
+                           db_adapter=adapter,
+                           fast_path=args.fast)
 
     index_html = (HERE / "index.html").read_bytes()
 

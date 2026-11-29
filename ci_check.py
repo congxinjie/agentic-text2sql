@@ -585,6 +585,23 @@ def check_synth_smoke():
         if not hits["understand"] or not hits["retrieve"] or not hits["plan"] \
                 or not hits["sql"] or not hits["explain"]:
             problems.append(f"桩 LLM 未覆盖完整链路: {hits}")
+        if hits["retrieve"] != 1:
+            problems.append(f"默认 fast_path=False 检索 LLM 应调用 1 次, 实际 {hits['retrieve']}")
+
+        # Fast Path 正对照: RAG 已锁定候选表时, 检索阶段 0 次 LLM 调用但 Trace 完整
+        fast_hits = install_stub(mod)
+        fast_agent = mod.QueryAgent(str(db), "ci-stub-key", verbose=False, sample_rows=0,
+                                    retrieve_mode="rag", rag_top_k=3, fast_path=True)
+        fast_ans = fast_agent.run(SMOKE_QUESTION, clarify=False)
+        if not fast_agent._rag_tables or len(fast_agent._rag_tables) > 3:
+            problems.append(f"Fast Path 的 RAG 候选表异常: {fast_agent._rag_tables}")
+        if fast_hits["retrieve"] != 0:
+            problems.append(f"Fast Path 未跳过检索 LLM: retrieve={fast_hits['retrieve']}")
+        if not any(e.stage == "检索相关表和字段" and "快速路径" in e.detail
+                   for e in fast_ans.trace.entries):
+            problems.append("Fast Path 未保留检索阶段/Trace")
+        if fast_ans.error or [list(r) for r in (fast_ans.rows or [])] != [[2]]:
+            problems.append(f"Fast Path 最终问答未通过: error={fast_ans.error} rows={fast_ans.rows!r}")
         for p in problems:
             print(f"      冒烟问题 -> {p}")
         print(f"      SQL      : {ans.sql}")
@@ -593,7 +610,7 @@ def check_synth_smoke():
         print(f"      阶段数   : {len(stages)} ({' / '.join(stages[:3])} …)")
         print(f"      桩 LLM 调用: {hits} (真实 API 调用 0 次)")
         ok = not problems
-    return ok, ("合成库 3 表 + 桩 LLM 端到端(理解→检索→计划→检查→SQL→安全校验→执行→检查结果→解释)通过"
+    return ok, ("合成库 3 表 + 桩 LLM 端到端通过; Fast Path 跳过检索 LLM 且 Trace 完整(正/负对照)"
                 if ok else f"合成库冒烟失败 {len(problems)} 处")
 
 
@@ -627,8 +644,11 @@ def check_sse():
                 problems.append(f"/api/health 返回 {status}")
             else:
                 try:
-                    if not json.loads(body).get("ok"):
+                    _health = json.loads(body)
+                    if not _health.get("ok"):
                         problems.append("/api/health 未返回 ok=true")
+                    if "fast_path" not in _health:
+                        problems.append("/api/health 缺少 fast_path 字段")
                 except ValueError:
                     problems.append("/api/health 不是合法 JSON")
 

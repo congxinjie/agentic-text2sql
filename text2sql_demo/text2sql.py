@@ -23,6 +23,7 @@
     python3 text2sql.py            # 无参数进入交互模式(支持追问)
     python3 text2sql.py --sample-rows 2 "..."   # 也可显式发 2 行样例(默认 0 行, 真实数据场景安全)
     python3 text2sql.py --log-level DEBUG "..."  # 调日志级别(默认 INFO)
+    python3 text2sql.py --fast "..."            # 开启 Fast Path(候选表已确定时跳过检索 LLM)
 
 配置(环境变量或 .env.local):
     LLM_API_KEY   必填, DeepSeek API Key
@@ -232,7 +233,8 @@ class QueryAgent:
                  sensitive_columns: list | None = None, on_stage=None,
                  entities: dict | None = None,
                  retrieve_mode: str = "full", rag_top_k: int = 6,
-                 decompose_mode: str = "off", db_adapter=None):
+                 decompose_mode: str = "off", db_adapter=None,
+                 fast_path: bool = False):
         self.db_path = db_path
         self.api_key = api_key
         self.verbose = verbose
@@ -276,6 +278,8 @@ class QueryAgent:
         self._short_schema_cache = {}
         self._rag_index = schema_rag.SchemaIndex(self.meta, self.biz_context) if self.retrieve_mode == "rag" else None
         self.decompose_mode = str(decompose_mode or "off").strip().lower()
+        # 可选 Fast Path: 候选表已确定时跳过检索阶段 LLM 往返(默认关闭, 旧行为不变)
+        self.fast_path = bool(fast_path)
         self.max_sub_questions = MAX_SUB_QUESTIONS
         self.trace = Trace()
         self._stage_idx = 0
@@ -512,6 +516,25 @@ class QueryAgent:
         return u
 
     # ---- 2 检索相关表和字段 ----
+    def _fast_retrieve(self, u: Understanding) -> Retrieval | None:
+        """Fast Path: RAG 已锁定 <=3 张表, 或全库 <=2 张表时, 直接构造 Retrieval。
+
+        仍然完整记录"检索相关表和字段"阶段(RUNNING + OK), 只是不发起检索 LLM 调用;
+        其它阶段(计划检查/安全校验/执行/结果检查/自动修复)全部照常执行。
+        """
+        target = []
+        if self.retrieve_mode == "rag" and self._rag_tables and len(self._rag_tables) <= 3:
+            target = [t for t in self._rag_tables if t in self.meta]
+        elif len(self.meta) <= 2:
+            target = list(self.meta)
+        if not target:
+            return None
+        self._begin_stage("检索相关表和字段")
+        r = Retrieval(tables=list(target),
+                      columns={t: list(self.meta[t]) for t in target})
+        self._stage("检索相关表和字段", "OK", f"快速路径跳过检索LLM: {target}")
+        return r
+
     def _retrieve(self, u: Understanding) -> Retrieval:
         self._begin_stage("检索相关表和字段")
         user = (f"{self._ctx()}\n\n问题理解:\n"
@@ -1209,7 +1232,8 @@ class QueryAgent:
             caliber_assertions=self.caliber_assertions, sample_rows=self.sample_rows,
             sensitive_columns=self.sensitive_columns, entities=self.entity_vocab,
             retrieve_mode=self.retrieve_mode, rag_top_k=self.rag_top_k,
-            decompose_mode="off", db_adapter=self.adapter)
+            decompose_mode="off", db_adapter=self.adapter,
+            fast_path=self.fast_path)
         sub_ans = []
         for sq in subs_q:
             try:
@@ -1315,8 +1339,12 @@ class QueryAgent:
             u.assumptions.append(f"用户未提供「{m}」, 使用合理默认")
 
         try:
-            # 2 检索
-            r = self._safe_stage("检索相关表和字段", self._retrieve, u)
+            # 2 检索(Fast Path 命中时不调用检索 LLM, 但保留完整阶段与 Trace)
+            r = None
+            if self.fast_path:
+                r = self._fast_retrieve(u)
+            if r is None:
+                r = self._safe_stage("检索相关表和字段", self._retrieve, u)
             # 3 计划
             plan = self._safe_stage("生成查询计划", self._plan, u, r)
             # 4 检查计划(发现问题则自动修正一次)
@@ -1435,6 +1463,10 @@ def main():
         i = args.index("--log-level")
         setup_logging(level=args[i + 1] if i + 1 < len(args) else "INFO")
         del args[i:i + 2]
+    fast_path = False
+    if "--fast" in args:
+        fast_path = True
+        args.remove("--fast")
     db_path = str((HERE / db_path).resolve())
 
     if not Path(db_path).exists():
@@ -1442,7 +1474,7 @@ def main():
         sys.exit(1)
 
     api_key = load_api_key()
-    agent = QueryAgent(db_path, api_key, sample_rows=sample_rows)
+    agent = QueryAgent(db_path, api_key, sample_rows=sample_rows, fast_path=fast_path)
     print(f"智能问数 Agent 就绪: 模型={MODEL} 库={Path(db_path).name} "
           f"样例数据行数={sample_rows} 日志={LOG_FILE}\n")
 
