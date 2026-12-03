@@ -1493,8 +1493,26 @@ def check_ui():
     csv_text = srv.make_csv(["a", "b"], [[1, "x,y"], [2, "q,z"]])
     if (chr(34) + "x,y" + chr(34)) not in csv_text or (chr(34) + "q,z" + chr(34)) not in csv_text:
         problems.append("make_csv 转义失败")
+    # 追问候选: 配置优先 / 无配置回落 / 无需追问为空
+    class _Ans:
+        def __init__(self, needs):
+            self.needs_clarification = needs
+    configured = [{"label": "选项A", "value": "补充A"},
+                  {"label": "选项B", "value": "补充B"},
+                  {"label": "选项C", "value": "补充C"}]
+    got_cfg = srv.build_clarify_options(_Ans(["需要补充"]), configured)
+    if [(x.get("label"), x.get("value")) for x in got_cfg] != [
+            ("选项A", "补充A"), ("选项B", "补充B"), ("选项C", "补充C")]:
+        problems.append(f"build_clarify_options 未优先使用配置: {got_cfg}")
+    got_fb = srv.build_clarify_options(_Ans(["需要补充"]), None)
+    if len(got_fb) != 3 or any(x.get("label") in ("选项A", "选项B", "选项C") for x in got_fb):
+        problems.append(f"build_clarify_options 无配置回落不符: {got_fb}")
+    if srv.build_clarify_options(_Ans([]), configured) != []:
+        problems.append("build_clarify_options 无需追问时未返回空列表")
+
     html = INDEX_HTML.read_text(encoding="utf-8")
-    for kw in ("chartWrap", "csvLink", "chart_svg", "csv_url", "lastContext",
+    for kw in ("clarify_options", "clarify-options", "自己输入分析目标",
+               "chartWrap", "csvLink", "chart_svg", "csv_url", "lastContext",
                "getReader(", "ReadableStream", "newTopicBtn",
                'fetch("/api/ask/stream"', "新话题",
                "clarifyChk", "useDefaultBtn", "pendingClarify",

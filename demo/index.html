@@ -21,6 +21,10 @@
   .ask label.chk { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--sub); }
   .ghostbtn { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:8px; padding:6px 12px; font-size:13px; cursor:pointer; margin-top:8px; }
   .ghostbtn:hover { background:#e0e6ff; }
+  .clarify-options { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 4px; }
+  .clarify-options button { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:8px; padding:7px 12px; font-size:13px; cursor:pointer; }
+  .clarify-options button:hover { background:#e0e6ff; }
+  .clarify-options button:disabled { opacity:.55; cursor:not-allowed; }
   .chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
   .chips button { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:999px; padding:5px 12px; font-size:13px; cursor:pointer; }
   #status { margin:12px 4px; color:var(--sub); font-size:14px; }
@@ -123,6 +127,7 @@
 const $ = (id) => document.getElementById(id);
 const q = $("q"), askBtn = $("askBtn"), status = $("status"), result = $("result");
 const clarifyChk = $("clarifyChk");
+const DEFAULT_PLACEHOLDER = q.placeholder;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -215,11 +220,32 @@ function render(data) {
   }
   if (Array.isArray(data.needs_clarification) && data.needs_clarification.length) {
     const items = data.needs_clarification.map(esc).map((m) => `<li>${m}</li>`).join("");
+    const options = Array.isArray(data.clarify_options) ? data.clarify_options : [];
     pendingClarify = { question: lastSubmittedQuestion, rounds: lastRounds };
-    $("answerView").innerHTML = `<div class="warn">需要追问以下信息:</div><ul>${items}</ul>` +
-      `<button id="useDefaultBtn" class="ghostbtn">直接按默认假设继续</button>`;
+    let opts = '<div class="clarify-options">';
+    opts += options.map((o) =>
+      `<button type="button" class="clarify-opt" data-value="${esc(o.value)}">${esc(o.label)}</button>`
+    ).join("");
+    opts += `<button id="useDefaultBtn" class="ghostbtn">按默认假设继续</button>`;
+    opts += `<button id="selfInputBtn" class="ghostbtn">自己输入分析目标…</button></div>`;
+    $("answerView").innerHTML = `<div class="warn">需要追问以下信息:</div><ul>${items}</ul>` + opts;
+    document.querySelectorAll(".clarify-opt").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!pendingClarify) return;
+        disableClarifyOptions();
+        q.value = btn.dataset.value || "";
+        ask();
+      });
+    });
     const _defBtn = $("useDefaultBtn");
     if (_defBtn) _defBtn.addEventListener("click", useDefaultContinue);
+    const _selfBtn = $("selfInputBtn");
+    if (_selfBtn) _selfBtn.addEventListener("click", () => {
+      disableClarifyOptions();
+      q.value = "";
+      q.placeholder = "请输入要补充的指标、维度或时间范围，按 Enter 发送";
+      q.focus();
+    });
     renderTrace(data.trace);
     return;
   }
@@ -397,6 +423,7 @@ async function streamAsk(question, reqId, clarify) {
 }
 
 async function ask() {
+  q.placeholder = DEFAULT_PLACEHOLDER;
   const raw = q.value.trim();
   if (!raw) { statusMsg("请先输入问题。", true); return; }
   let question = raw, rounds = 0;
@@ -423,8 +450,13 @@ async function ask() {
   }
 }
 
+function disableClarifyOptions() {
+  document.querySelectorAll(".clarify-options button").forEach((b) => { b.disabled = true; });
+}
+
 // 直接按默认假设继续: 不发补充信息, 以 clarify=false 重跑累计问题
 function useDefaultContinue() {
+  disableClarifyOptions();
   if (!pendingClarify) return;
   const prevRounds = pendingClarify.rounds || 0;
   const question = pendingClarify.question +
@@ -456,6 +488,7 @@ $("newTopicBtn").addEventListener("click", () => {
   lastSubmittedQuestion = "";
   lastRounds = 0;
   q.value = "";
+  q.placeholder = DEFAULT_PLACEHOLDER;
   settled = true;
   if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
   stopTimer();

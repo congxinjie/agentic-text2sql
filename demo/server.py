@@ -116,6 +116,51 @@ def load_biz_context_file(path: str | None):
             data.get("entities") or {})
 
 
+def load_clarify_options(path: str | None) -> list:
+    """读取可选的追问候选; 返回 [{label, value}, ...], 非法项忽略。"""
+    if not path:
+        return []
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("clarify_options") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        value = str(item.get("value") or "").strip()
+        if label and value:
+            out.append({"label": label, "value": value})
+    return out
+
+
+def build_clarify_options(ans, configured_options=None) -> list:
+    """生成追问候选: 有配置优先用配置, 否则用与业务无关的通用分析选项。"""
+    needs = list(getattr(ans, "needs_clarification", None) or [])
+    if not needs:
+        return []
+    if configured_options:
+        valid = []
+        for item in configured_options:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            value = str(item.get("value") or "").strip()
+            if label and value:
+                valid.append({"label": label, "value": value})
+        if valid:
+            return valid[:4]
+    return [
+        {"label": "先看数据总量", "value": "先统计核心表的数据总量"},
+        {"label": "按主要维度分组", "value": "按主要分类维度分组统计数量"},
+        {"label": "按时间看趋势", "value": "按时间维度统计变化趋势"},
+    ]
+
+
 def load_adapter_module(spec: str, db_target):
     """按 "<模块名或 .py 路径>:<类名>" 加载并实例化自定义数据库适配器(供 --adapter-module 用)。
 
@@ -280,7 +325,8 @@ def make_chart_svg(headers, rows, max_rows=20, intent: str = ""):
         return ""
 
 
-def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, context=None) -> dict:
+def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, context=None,
+            clarify_options=None) -> dict:
     t0 = time.time()
     orig_question = question
     # 统一走引擎的通用拼接; server 原有触发条件是"上一轮问题存在"。
@@ -294,6 +340,7 @@ def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, cont
         "answerable": ans.answerable,
         "reject_reason": ans.reject_reason,
         "needs_clarification": ans.needs_clarification,
+        "clarify_options": build_clarify_options(ans, clarify_options),
         "sql": ans.sql,
         "headers": ans.headers,
         "rows": ans.rows,
@@ -322,7 +369,8 @@ def run_ask(agent: QueryAgent, question: str, clarify: bool, on_stage=None, cont
     }
 
 
-def run_ask_stream(agent: QueryAgent, question: str, clarify: bool, emit, context=None) -> dict:
+def run_ask_stream(agent: QueryAgent, question: str, clarify: bool, emit, context=None,
+                   clarify_options=None) -> dict:
     """M10: 跑一次问答, 边跑边把阶段进度交给 emit(纯标准库, 不加线程/队列)。
 
     - 每条阶段事件只含 type/seq/stage/status/ts/elapsed_s; **不带 detail**
@@ -339,7 +387,8 @@ def run_ask_stream(agent: QueryAgent, question: str, clarify: bool, emit, contex
         emit({"type": "stage", "seq": seq, "stage": stage, "status": status,
               "ts": round(time.time(), 3), "elapsed_s": round(time.time() - t0, 2)})
 
-    payload = run_ask(agent, question, clarify, on_stage=_on_stage, context=context)
+    payload = run_ask(agent, question, clarify, on_stage=_on_stage, context=context,
+                      clarify_options=clarify_options)
     done = {"type": "done", "seq": seq + 1, "ts": round(time.time(), 3), "result": payload}
     emit(done)
     return done
@@ -367,7 +416,8 @@ class Handler(BaseHTTPRequestHandler):
     def _ask(self, question: str, clarify: bool, context=None) -> dict:
         # M14: 不再持全局锁 —— QueryAgent 的运行态已线程局部化, SQLite 每次查询独立只读连接。
         try:
-            payload = run_ask(self.server.agent, question, clarify, context=context)
+            payload = run_ask(self.server.agent, question, clarify, context=context,
+                              clarify_options=getattr(self.server, "clarify_options", None))
             payload["ok"] = True
             # M9: 只记长度/行数/耗时/状态, 不记问题正文与结果数据
             LOG.info("[演示问答] 问题长度=%d clarify=%s 耗时=%.2fs 可答=%s 结果行数=%d 有错误=%s",
@@ -409,7 +459,9 @@ class Handler(BaseHTTPRequestHandler):
         """流式问答: 每个阶段到达即推一条事件, 最后推终止事件(内含与 /api/ask 相同的完整结果)。"""
         self._sse_open()
         try:
-            done = run_ask_stream(self.server.agent, question, clarify, self._sse_send, context=context)
+            done = run_ask_stream(self.server.agent, question, clarify, self._sse_send,
+                                  context=context,
+                                  clarify_options=getattr(self.server, "clarify_options", None))
             payload = done["result"]
             # M9 红线: 只记长度/行数/耗时/状态, 不记问题正文与结果数据
             LOG.info("[演示流式问答] 问题长度=%d clarify=%s 耗时=%.2fs 阶段事件数=%d 可答=%s 结果行数=%d 有错误=%s",
@@ -557,6 +609,7 @@ def main(argv=None):
     if args.biz_context:
         biz_file = str(resolve_path(args.biz_context, ROOT).resolve())
     biz_context, sql_hints, caliber_assertions, sensitive_columns, entities = load_biz_context_file(biz_file)
+    clarify_options = load_clarify_options(biz_file)
 
     try:
         api_key = text2sql.load_api_key()
@@ -588,6 +641,7 @@ def main(argv=None):
     server.db_path = db_display
     server.adapter_is_custom = adapter is not None
     server.biz_context_file = biz_file
+    server.clarify_options = clarify_options
     server.index_html = index_html
 
     print(f"智能问数演示服务已启动: http://127.0.0.1:{args.port}", flush=True)
