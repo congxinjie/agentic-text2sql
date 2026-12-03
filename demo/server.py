@@ -138,6 +138,20 @@ def load_clarify_options(path: str | None) -> list:
     return out
 
 
+def load_example_questions(path: str | None) -> list[str]:
+    """读取可选的示例问题; 仅保留非空字符串。"""
+    if not path:
+        return []
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("example_questions") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+
+
 def build_clarify_options(ans, configured_options=None) -> list:
     """生成追问候选: 有配置优先用配置, 否则用与业务无关的通用分析选项。"""
     needs = list(getattr(ans, "needs_clarification", None) or [])
@@ -279,6 +293,11 @@ def make_chart_svg(headers, rows, max_rows=20, intent: str = ""):
                 data.append((str(r[0]), v))
         if len(data) < 2:
             return ""
+        def fmt_num(v):
+            fv = float(v)
+            if fv.is_integer():
+                return f"{int(fv):,}"
+            return f"{fv:,.2f}"
         if str(intent or "").strip() == "趋势":
             W, H = 540, 200
             left, right, top, bottom = 44.0, 520.0, 22.0, 168.0
@@ -303,7 +322,7 @@ def make_chart_svg(headers, rows, max_rows=20, intent: str = ""):
                 lab = label if len(label) <= 10 else label[:10] + "…"
                 parts.append(f"<circle cx=\"{x:.1f}\" cy=\"{y:.1f}\" r=\"3\" fill=\"#2f54eb\"/>")
                 parts.append(f"<text x=\"{x:.1f}\" y=\"{y - 6:.1f}\" font-size=\"10\" "
-                             f"fill=\"#1f2430\" text-anchor=\"middle\">{v:,.2f}</text>")
+                             f"fill=\"#1f2430\" text-anchor=\"middle\">{fmt_num(v)}</text>")
                 parts.append(f"<text x=\"{x:.1f}\" y=\"190\" font-size=\"10\" "
                              f"fill=\"#6b7280\" text-anchor=\"middle\">{_esc(lab)}</text>")
             parts.append("</svg>")
@@ -317,8 +336,9 @@ def make_chart_svg(headers, rows, max_rows=20, intent: str = ""):
             w = max(2.0, 300.0 * abs(v) / mx)
             lab = label if len(label) <= 10 else label[:10] + "…"
             parts.append(f"<text x=\"0\" y=\"{y + 14}\" font-size=\"11\" fill=\"#6b7280\">{_esc(lab)}</text>")
-            parts.append(f"<rect x=\"120\" y=\"{y + 3}\" width=\"{w:.1f}\" height=\"13\" rx=\"2\" fill=\"#2f54eb\" opacity=\"0.85\"/>")
-            parts.append(f"<text x=\"{120 + w + 6:.1f}\" y=\"{y + 14}\" font-size=\"11\" fill=\"#1f2430\">{v:,.2f}</text>")
+            fill = "#cf1322" if v < 0 else "#2f54eb"
+            parts.append(f"<rect x=\"120\" y=\"{y + 3}\" width=\"{w:.1f}\" height=\"13\" rx=\"2\" fill=\"{fill}\" opacity=\"0.85\"><title>{_esc(label)}: {fmt_num(v)}</title></rect>")
+            parts.append(f"<text x=\"{120 + w + 6:.1f}\" y=\"{y + 14}\" font-size=\"11\" fill=\"#1f2430\">{fmt_num(v)}</text>")
         parts.append("</svg>")
         return "".join(parts)
     except Exception:
@@ -500,6 +520,9 @@ class Handler(BaseHTTPRequestHandler):
                 "adapter": getattr(self.server.agent.adapter, "name", "sqlite"),
                 "readonly": (True if not getattr(self.server, "adapter_is_custom", False)
                              else "由适配器保证"),
+                "example_questions": list(getattr(self.server, "example_questions", []) or []),
+                "has_biz_context": bool(self.server.biz_context_file),
+                "offline": bool(getattr(self.server, "offline_mode", False)),
                 "sample_rows": self.server.agent.sample_rows,
                 "sensitive_columns": self.server.agent.sensitive_columns,
                 "fast_path": bool(getattr(self.server.agent, "fast_path", False)),
@@ -610,6 +633,7 @@ def main(argv=None):
         biz_file = str(resolve_path(args.biz_context, ROOT).resolve())
     biz_context, sql_hints, caliber_assertions, sensitive_columns, entities = load_biz_context_file(biz_file)
     clarify_options = load_clarify_options(biz_file)
+    example_questions = load_example_questions(biz_file)
 
     try:
         api_key = text2sql.load_api_key()
@@ -642,6 +666,8 @@ def main(argv=None):
     server.adapter_is_custom = adapter is not None
     server.biz_context_file = biz_file
     server.clarify_options = clarify_options
+    server.example_questions = example_questions
+    server.offline_mode = args.offline
     server.index_html = index_html
 
     print(f"智能问数演示服务已启动: http://127.0.0.1:{args.port}", flush=True)
