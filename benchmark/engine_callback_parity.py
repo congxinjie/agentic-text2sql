@@ -61,6 +61,9 @@ EXPLAIN_TEXT = "华东地区共有若干客户。默认假设: 统计口径为�
 
 
 def load_engine(path: Path, name: str):
+    parent = str(path.resolve().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
