@@ -221,7 +221,7 @@ function render(data) {
   if (Array.isArray(data.needs_clarification) && data.needs_clarification.length) {
     const items = data.needs_clarification.map(esc).map((m) => `<li>${m}</li>`).join("");
     const options = Array.isArray(data.clarify_options) ? data.clarify_options : [];
-    pendingClarify = { question: lastSubmittedQuestion, rounds: lastRounds };
+    pendingClarify = { question: lastSubmittedQuestion, rounds: lastRounds, options };
     let opts = '<div class="clarify-options">';
     opts += options.map((o) =>
       `<button type="button" class="clarify-opt" data-value="${esc(o.value)}">${esc(o.label)}</button>`
@@ -428,8 +428,11 @@ async function ask() {
   if (!raw) { statusMsg("请先输入问题。", true); return; }
   let question = raw, rounds = 0;
   if (pendingClarify) {
-    question = pendingClarify.question + "\n[补充信息] " + raw;
+    const options = pendingClarify.options || [];
+    const chosen = options.find((o) => o && (o.value === raw || o.label === raw));
     rounds = (pendingClarify.rounds || 0) + 1;
+    // 选项/精确标签是完整分析目标: 直接作为独立问题, 避免与"帮我分析一下"拼接后再次被判定模糊。
+    question = chosen ? chosen.value : pendingClarify.question + "\n[补充信息] " + raw;
   }
   pendingClarify = null;  // 已消费; 若服务端再次追问, render 会重新写入
   lastSubmittedQuestion = question;
