@@ -40,6 +40,7 @@ def build_agent() -> text2sql.QueryAgent:
     """构造企业库 Agent: 库=enterprise.db(只读), 语义=biz_context + sql_hints 注入。"""
     return text2sql.QueryAgent(DB, text2sql.load_api_key(), verbose=False,
                                biz_context=ENTERPRISE_BIZ, sql_hints=SQL_HINTS,
+                               caliber_assertions=CALIBER_ASSERTIONS,
                                sensitive_columns=SENSITIVE_COLUMNS, entities=ENTITIES)
 
 

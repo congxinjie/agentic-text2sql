@@ -609,7 +609,7 @@ class QueryAgent:
                 issues.append(f"指标「{m}」未体现在计划中")
 
         # 4.5 时间范围应体现在筛选/步骤中
-        if u.time_range and "time" not in text.lower() and "date" not in text.lower():
+        if u.time_range and not re.search(r"time|date|_dt\b|\b20\d{2}", text, re.I):
             issues.append(f"时间范围「{u.time_range}」未体现在计划中")
 
         # 4.6 有指标时必须有聚合
@@ -705,6 +705,7 @@ class QueryAgent:
         user = (f"{self._ctx()}\n\n原计划:\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
                 f"检查发现以下问题:\n" + "\n".join(f"- {i}" for i in issues) +
                 f"\n\n请修正计划, 输出新的查询计划 JSON(只输出 JSON)。")
+        user += self._dialect_hint()
         new_plan = llm_json(PLAN_SYS, user, self.api_key)
         self._stage("生成查询计划", "WARN", "根据检查结果自动修正计划(一次)")
         return new_plan
@@ -1084,6 +1085,7 @@ class QueryAgent:
             idx.append(k)
         if len(idx) >= len(headers):
             return headers, rows
+        LOG.info("[输出列裁剪] 原列数=%d 裁剪后=%d", len(headers), len(idx))
         return [headers[i] for i in idx], [tuple(r[i] for i in idx) for r in rows]
 
     # ---- 7b SQL 修复一次(执行失败与结果列缺失共用同一修复机制) ----

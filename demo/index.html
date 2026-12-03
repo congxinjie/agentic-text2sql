@@ -148,7 +148,7 @@ function renderTrace(trace) {
   const repaired = trace.filter((t) => t.detail && t.detail.includes("修复"));
   let html = repaired.length
     ? `<div class="muted">检测到 ${repaired.length} 次自动修复: ` +
-      repaired.map((t) => `${t.stage}(${t.detail})`).join("; ") + "</div>"
+      repaired.map((t) => `${esc(t.stage)}(${esc(t.detail)})`).join("; ") + "</div>"
     : '<div class="muted">本次查询各阶段一次通过, 未触发 SQL 自动修复。</div>';
   html += '<ul class="trace">' + trace.map((t, i) => {
     const cls = t.status === "OK" ? "ok" : t.status === "WARN" ? "warn" : "fail";

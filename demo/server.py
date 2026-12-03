@@ -445,7 +445,9 @@ class Handler(BaseHTTPRequestHandler):
                 "model": text2sql.MODEL,
                 "db": str(self.server.db_path),
                 "biz_context_file": self.server.biz_context_file,
-                "readonly": True,
+                "adapter": getattr(self.server.agent.adapter, "name", "sqlite"),
+                "readonly": (True if not getattr(self.server, "adapter_is_custom", False)
+                             else "由适配器保证"),
                 "sample_rows": self.server.agent.sample_rows,
                 "sensitive_columns": self.server.agent.sensitive_columns,
                 "fast_path": bool(getattr(self.server.agent, "fast_path", False)),
@@ -584,6 +586,7 @@ def main(argv=None):
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.agent = agent
     server.db_path = db_display
+    server.adapter_is_custom = adapter is not None
     server.biz_context_file = biz_file
     server.index_html = index_html
 

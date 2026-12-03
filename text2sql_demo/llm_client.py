@@ -118,6 +118,8 @@ def llm_chat(system: str, user: str, api_key: str, max_tokens: int = 1500, *,
                 content = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError) as e:
                 raise RuntimeError(f"LLM 响应格式异常: {str(data)[:300]}") from e
+            if content is None:
+                content = ""
             record_usage(data.get("usage") or {})
             # M9: 空返回是野外最难发现的问题, 必须记 WARNING(不改行为: 仍返回空串)
             if isinstance(content, str) and not content.strip():

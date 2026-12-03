@@ -795,10 +795,11 @@ def start_server(py, db_path, biz, offline, port, auto, no_smoke, no_browser):
             warn("离线模式: 页面可以打开、界面要素可看, 但提问会提示缺少密钥。")
             warn("配置密钥后重跑本向导即可获得完整问答。")
         elif not no_smoke:
+            smoke_q = SMOKE_QUESTION if biz else "各地区分别有多少客户?"
             say("")
-            info("正在做一次真实问答冒烟(会消耗少量 token): {}".format(SMOKE_QUESTION))
+            info("正在做一次真实问答冒烟(会消耗少量 token): {}".format(smoke_q))
             t0 = time.time()
-            result = smoke_ask(port, SMOKE_QUESTION)
+            result = smoke_ask(port, smoke_q)
             elapsed = time.time() - t0
             if result.get("ok") and result.get("answerable"):
                 headers = result.get("headers") or []
