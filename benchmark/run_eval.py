@@ -407,7 +407,7 @@ def main():
     A(f"> 生成时间:{datetime.now().isoformat(timespec='seconds')}")
     A(f"> 数据库:`{DB}`(enterprise.db, 91MB, 只读)")
     A("> 引擎:text2sql_demo/text2sql.py 9 阶段 QueryAgent,biz_context=企业口径语义")
-    A("> 模型:引擎默认(deepseek-v4-flash 可经 LLM_MODEL 覆盖);全部数字来自真实运行,禁止估算")
+    A(f"> 模型:{', '.join(sorted({r['model'] for r in records}))}(可通过 LLM_MODEL 覆盖);全部数字来自真实运行,禁止估算")
     A("> 隐私:受限字段(sensitive_columns, 如 sor_pty_id)样例数据不外发、SQL 引用拦截、结果列掩码;真实数据建议 --sample-rows 0")
     A("")
     _ns = sum(1 for r in records if r["difficulty"] == "simple")
@@ -522,7 +522,7 @@ def main():
     A(f"- 端到端准确率 **{all_s['e2e_rate']}%**(目标 ≥90%),幻觉率 {all_s['hallucination_rate']}%。")
     A("- 复现: `cd benchmark && python run_eval.py`(需 text2sql_demo/.env.local 的 LLM_API_KEY)。")
     A("- 说明: 口径正确率为规则启发式(必需表+必需时间字面量, 单快照/纯维度表豁免);结果比对按 docs/评测口径定义.md(数值以 gold 小数位数为准先四舍五入再比, 分组标签去'岁'规范化, 容差 1e-6 兜底)。")
-    A("- E1-E9 异常边界场景与 300/400 码不可答问题未计入本 {len(records)} 问, 见 edge_cases 运行结果。")
+    A(f"- E1-E9 异常边界场景与 300/400 码不可答问题未计入本 {len(records)} 问, 见 edge_cases 运行结果。")
     REPORT.write_text("\n".join(lines), encoding="utf-8")
     print(f"报告已写: {REPORT}")
 

@@ -7,7 +7,7 @@
 
 | 项 | 值 |
 |---|---|
-| 数据库 | `customer_marketing_db/marketing.db`(虚构银行营销库, 6 表, 4537 行) |
+| 数据库 | `customer_marketing_db/marketing.db`(虚构银行营销库, 5 张业务表, 4517 行;另含 `sqlite_sequence` 元数据表,不计入) |
 | 生成 | `python3 customer_marketing_db/create_db.py`(纯标准库, 固定种子, 瞬时生成) |
 | 表结构 | `customers`(200)/`assets`(1287)/`transactions`(2000)/`campaigns`(10)/`contacts`(1020) |
 | 业务口径注入 | **无** —— 走引擎默认 `BUSINESS_DESC`(银行语义),**与券商口径完全无关** |
