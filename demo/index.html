@@ -21,6 +21,17 @@
   .ask label.chk { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--sub); }
   .ghostbtn { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:8px; padding:6px 12px; font-size:13px; cursor:pointer; margin-top:8px; }
   .ghostbtn:hover { background:#e0e6ff; }
+  .ask button.stopbtn { background:#cf1322; }
+  .envbar { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; font-size:12px; }
+  .envbar:empty { display:none; }
+  .envbar span { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:2px 9px; }
+  .ctxbar { flex-basis:100%; display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--sub); border-top:1px dashed var(--line); padding-top:8px; }
+  .ctxbar button { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:6px; padding:2px 8px; font-size:12px; cursor:pointer; }
+  .sql-tools { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+  .sql-tools .ghostbtn { margin-top:0; }
+  .entity-list { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 8px; }
+  .entity-tag { background:#eef1ff; border:1px solid #dbe2ff; border-radius:6px; padding:2px 7px; font-size:12px; }
+  .repair-hit { color:var(--warn); }
   .clarify-options { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 4px; }
   .clarify-options button { background:#eef1ff; color:var(--brand); border:1px solid #dbe2ff; border-radius:8px; padding:7px 12px; font-size:13px; cursor:pointer; }
   .clarify-options button:hover { background:#e0e6ff; }
@@ -68,22 +79,25 @@
 <header>
   <h1>📊 智能问数 Agent</h1>
   <p>自然语言 → 结构化计划 → 只读 SQL → 结果表格 → 口径说明与默认假设 → 失败自修复过程, 全程可溯源。</p>
+  <div id="envBar" class="envbar"></div>
 </header>
 <main>
   <section class="ask">
     <input id="q" type="text" placeholder="输入你的取数问题, 例如: 华东地区有多少客户?" autocomplete="off">
     <button id="askBtn">提问</button>
+    <button id="stopBtn" type="button" class="stopbtn hidden">停止</button>
     <button id="newTopicBtn" class="ghost" title="清空上一轮上下文, 下一问按新话题处理">新话题</button>
     <label class="chk"><input type="checkbox" id="clarifyChk" checked> 允许模糊追问</label>
-    <div class="chips" style="width:100%">
+    <div class="chips" id="chips" style="width:100%">
       <button data-q="华东地区有多少客户?">华东地区有多少客户?</button>
       <button data-q="2025 年哪个月交易金额最高?">2025 年哪个月交易金额最高?</button>
       <button data-q="今天天气怎么样?适合买基金吗?">今天天气怎么样?</button>
     </div>
+    <div id="ctxBar" class="ctxbar hidden"></div>
   </section>
 
   <div id="status" class="hidden">
-    <div><span id="statusText"></span> <span class="muted">已用</span> <b id="timer">0.0s</b></div>
+    <div><span id="statusText"></span> <span id="timerWrap" class="hidden"><span class="muted">已用</span> <b id="timer">0.0s</b></span></div>
     <ul class="steps" id="steps"></ul>
   </div>
 
@@ -95,12 +109,14 @@
 
     <details id="planBox">
       <summary>① 结构化计划(表 / 字段 / 步序 / 口径断言 / 识别实体, 可展开)</summary>
+      <div id="entityView"></div>
       <pre id="planView"></pre>
       <div id="assertView" class="muted"></div>
     </details>
 
     <details id="sqlBox">
       <summary>② SQL</summary>
+      <div class="sql-tools"><span id="queryPlanView" class="muted"></span><button id="copySqlBtn" type="button" class="ghostbtn">复制 SQL</button></div>
       <pre><code id="sqlView"></code></pre>
     </details>
 
@@ -108,7 +124,7 @@
       <summary>③ 结果表格 / 图表 / 导出</summary>
       <div id="tableWrap"></div>
       <div id="chartWrap"></div>
-      <div><a id="csvLink" class="csv" download="query_result.csv" href="#">导出 CSV</a></div>
+      <div><a id="csvLink" class="csv hidden" download="query_result.csv" href="#">导出 CSV</a></div>
     </details>
 
     <details id="caliberBox">
@@ -117,7 +133,7 @@
     </details>
 
     <details id="repairBox">
-      <summary>⑤ 失败自修复过程(执行轨迹)</summary>
+      <summary id="repairSummary">⑤ 失败自修复过程(执行轨迹)</summary>
       <div id="traceView"></div>
     </details>
   </section>
@@ -127,7 +143,8 @@
 const $ = (id) => document.getElementById(id);
 const q = $("q"), askBtn = $("askBtn"), status = $("status"), result = $("result");
 const clarifyChk = $("clarifyChk");
-const DEFAULT_PLACEHOLDER = q.placeholder;
+let defaultPlaceholder = q.placeholder;
+const DEFAULT_REPAIR_SUMMARY = "⑤ 失败自修复过程(执行轨迹)";
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -141,16 +158,209 @@ function statusMsg(text, show) {
   status.classList.toggle("hidden", !show);
 }
 
-document.querySelectorAll(".chips button").forEach((b) => {
-  b.addEventListener("click", () => { q.value = b.dataset.q; q.focus(); });
-});
+function bindChips() {
+  document.querySelectorAll(".chips button").forEach((b) => {
+    b.addEventListener("click", () => {
+      q.value = b.dataset.q || "";
+      q.placeholder = defaultPlaceholder;
+      q.focus();
+    });
+  });
+}
+
+function renderChips(questions) {
+  const box = $("chips");
+  if (!box) return;
+  const items = (Array.isArray(questions) ? questions : [])
+    .map((x) => String(x || "").trim()).filter(Boolean);
+  if (!items.length) return;  // 保留 HTML 里的默认兜底 chips
+  box.innerHTML = items.map((x) =>
+    `<button data-q="${esc(x)}">${esc(x)}</button>`).join("");
+  bindChips();
+}
+
+function renderEnvBar(h) {
+  const bar = $("envBar");
+  if (!bar) return;
+  const db = String(h.db || "").split(/[\\/]/).pop() || "-";
+  const chips = [];
+  chips.push(`库: ${db}`);
+  if (h.readonly === true) chips.push("只读");
+  else if (h.readonly) chips.push(`只读: ${h.readonly}`);
+  if (h.model) chips.push(`模型: ${h.model}`);
+  chips.push(`样例出境: ${Number(h.sample_rows || 0)} 行`);
+  chips.push(h.has_biz_context ? "口径: 已注入" : "口径: 默认语义");
+  if (h.offline) chips.push("离线演示");
+  bar.innerHTML = chips.map((x) => `<span>${esc(x)}</span>`).join("");
+}
+
+async function loadHealth() {
+  try {
+    const resp = await fetch("/api/health");
+    if (!resp.ok) return;
+    const h = await resp.json();
+    renderEnvBar(h);
+    if (Array.isArray(h.example_questions) && h.example_questions.length > 0) {
+      renderChips(h.example_questions);
+      defaultPlaceholder = `例如: ${h.example_questions[0]}`;
+      q.placeholder = defaultPlaceholder;
+    }
+  } catch (e) {
+    // 健康检查失败静默降级, 保留 HTML 默认示例
+  }
+}
+
+function clearDetailPanels() {
+  $("planView").textContent = "";
+  $("assertView").innerHTML = "";
+  $("entityView").innerHTML = "";
+  $("sqlView").textContent = "";
+  $("queryPlanView").textContent = "";
+  $("tableWrap").innerHTML = "";
+  $("chartWrap").innerHTML = "";
+  $("caliberView").innerHTML = "";
+  $("traceView").innerHTML = "";
+  const csv = $("csvLink");
+  csv.classList.add("hidden");
+  csv.href = "#";
+  const copyBtn = $("copySqlBtn");
+  if (copyBtn) copyBtn.textContent = "复制 SQL";
+  ["planBox", "sqlBox", "resultBox", "caliberBox", "repairBox"].forEach((id) => {
+    const el = $(id);
+    if (el) { el.open = false; el.classList.remove("hidden"); }
+  });
+  const summary = $("repairSummary");
+  if (summary) { summary.textContent = DEFAULT_REPAIR_SUMMARY; summary.classList.remove("repair-hit"); }
+}
+
+function showOnlyTrace(trace) {
+  ["planBox", "sqlBox", "resultBox", "caliberBox"].forEach((id) => {
+    const el = $(id); if (el) el.classList.add("hidden");
+  });
+  const box = $("repairBox");
+  box.classList.remove("hidden");
+  if (Array.isArray(trace) && trace.length) {
+    box.open = true;
+    renderTrace(trace);
+  } else {
+    box.open = false;
+    box.classList.add("hidden");
+  }
+}
+
+function renderEntities(entities, covered) {
+  const box = $("entityView");
+  if (!box) return;
+  if (Array.isArray(entities) && entities.length) {
+    box.innerHTML = '<div class="entity-list">' + entities.map((e) => {
+      const src = e && e.source === "explicit" ? "问题直指" : "计划隐含";
+      return `<span class="entity-tag"><b>${esc(e && e.name)}</b> ` +
+        `${esc(src)} · ${esc(e && e.table)}.${esc(e && e.key)}</span>`;
+    }).join("") + "</div>";
+  } else if (covered === false) {
+    box.innerHTML = '<div class="muted">本次查询未命中注入实体词表（entities_covered=false）</div>';
+  } else {
+    box.innerHTML = "";
+  }
+}
+
+function renderQueryPlan(qp) {
+  const el = $("queryPlanView");
+  if (!el) return;
+  if (!qp || typeof qp !== "object" || !("n_search" in qp || "n_index_scan" in qp || "n_full_scan" in qp)) {
+    el.textContent = "";
+    return;
+  }
+  el.textContent = `执行计划：索引搜索 ${Number(qp.n_search || 0)} · ` +
+    `索引扫描 ${Number(qp.n_index_scan || 0)} · 全表扫描 ${Number(qp.n_full_scan || 0)}`;
+}
+
+async function copySql() {
+  const text = $("sqlView").textContent || "";
+  if (!text) return;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch (e) {
+    ok = false;
+  }
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+  }
+  const btn = $("copySqlBtn");
+  if (!btn) return;
+  btn.textContent = ok ? "已复制" : "复制失败";
+  setTimeout(() => { btn.textContent = "复制 SQL"; }, 1500);
+}
+
+function syncContextBar() {
+  const bar = $("ctxBar");
+  if (!bar) return;
+  if (!lastContext) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const full = String(lastContext.question || "");
+  const short = full.length > 32 ? full.slice(0, 32) + "…" : full;
+  bar.innerHTML = `<span>当前将延续上一轮上下文：「${esc(short)}」</span>` +
+    `<button type="button" id="clearCtxBtn">清除上下文</button>`;
+  bar.classList.remove("hidden");
+  const btn = $("clearCtxBtn");
+  if (btn) btn.addEventListener("click", clearContextOnly);
+}
+
+function clearContextOnly() {
+  lastContext = null;
+  lastHadContext = false;
+  pendingClarify = null;
+  lastSubmittedQuestion = "";
+  lastRounds = 0;
+  syncContextBar();
+  q.placeholder = defaultPlaceholder;
+  statusMsg("已清除上下文: 当前屏幕结果保留, 下一问按新话题处理。", true);
+  setTimeout(() => { if (!askBtn.disabled) statusMsg("", false); }, 3000);
+  q.focus();
+}
+
+function setRequestActive(active) {
+  askBtn.disabled = !!active;
+  $("stopBtn").classList.toggle("hidden", !active);
+}
+
+function stopRequest() {
+  requestSeq++;
+  settled = true;
+  if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
+  stopTimer();
+  setRequestActive(false);
+  statusMsg("已手动停止本次查询。", true);
+  setTimeout(() => { if (!askBtn.disabled) statusMsg("", false); }, 3000);
+}
 
 function renderTrace(trace) {
+  const summary = $("repairSummary");
   if (!Array.isArray(trace) || trace.length === 0) {
     $("traceView").innerHTML = '<div class="empty">(无执行轨迹)</div>';
+    if (summary) { summary.textContent = DEFAULT_REPAIR_SUMMARY; summary.classList.remove("repair-hit"); }
     return;
   }
   const repaired = trace.filter((t) => t.detail && t.detail.includes("修复"));
+  if (summary) {
+    summary.textContent = repaired.length
+      ? `⑤ 失败自修复过程（已自动修复 ${repaired.length} 次）`
+      : DEFAULT_REPAIR_SUMMARY;
+    summary.classList.toggle("repair-hit", repaired.length > 0);
+  }
+  if (repaired.length > 0) $("repairBox").open = true;
   let html = repaired.length
     ? `<div class="muted">检测到 ${repaired.length} 次自动修复: ` +
       repaired.map((t) => `${esc(t.stage)}(${esc(t.detail)})`).join("; ") + "</div>"
@@ -211,11 +421,12 @@ function render(data) {
 
   if (data.ok === false) {
     $("answerView").innerHTML = `<div class="fail">请求失败: ${esc(data.error || "未知错误")}</div>`;
+    showOnlyTrace(data.trace);
     return;
   }
   if (data.answerable === false) {
     $("answerView").innerHTML = `<div class="fail">拒绝回答: ${esc(data.reject_reason || "该问题无法由当前数据库回答")}</div>`;
-    renderTrace(data.trace);
+    showOnlyTrace(data.trace);
     return;
   }
   if (Array.isArray(data.needs_clarification) && data.needs_clarification.length) {
@@ -246,22 +457,32 @@ function render(data) {
       q.placeholder = "请输入要补充的指标、维度或时间范围，按 Enter 发送";
       q.focus();
     });
-    renderTrace(data.trace);
+    showOnlyTrace(data.trace);
     return;
   }
   if (data.error) {
     $("answerView").innerHTML = `<div class="fail">处理失败: ${esc(data.error)}</div>`;
-    renderTrace(data.trace);
+    showOnlyTrace(data.trace);
     return;
   }
 
+  ["planBox", "sqlBox", "resultBox", "caliberBox", "repairBox"].forEach((id) => {
+    $(id).classList.remove("hidden");
+  });
   $("answerView").innerHTML = `<div class="ok">结论</div><div>${esc(data.explanation || "(无结论)")}</div>`;
+  renderEntities(data.entities || [], data.entities_covered);
   renderPlan(data.plan, data.caliber_assertions);
   $("sqlView").textContent = data.sql || "(无 SQL)";
+  renderQueryPlan(data.query_plan);
   renderTable(data.headers, data.rows, data.truncated);
   $("chartWrap").innerHTML = data.chart_svg || "";
-  $("csvLink").href = data.csv_url || "#";
+  const hasRows = Array.isArray(data.rows) && data.rows.length > 0;
+  $("resultBox").open = true;
+  const csv = $("csvLink");
+  csv.href = data.csv_url || "#";
+  csv.classList.toggle("hidden", !hasRows);
   lastContext = { question: data.question, sql: data.sql, explanation: data.explanation, headers: data.headers, rows: (data.rows || []).slice(0, 3) };
+  syncContextBar();
   const assume = (data.explanation || "").includes("假设") ? data.explanation : "";
   $("caliberView").innerHTML =
     `<div><b>结论与口径说明</b>(来自引擎解释阶段):</div>` +
@@ -302,6 +523,7 @@ function markStage(stage, status) {
 
 function startTimer() {
   stopTimer();
+  $("timerWrap").classList.remove("hidden");
   const t0 = Date.now();
   $("timer").textContent = "0.0s";
   timerId = setInterval(() => {
@@ -309,12 +531,15 @@ function startTimer() {
   }, 100);
 }
 
-function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
+function stopTimer() {
+  if (timerId) { clearInterval(timerId); timerId = null; }
+  $("timerWrap").classList.add("hidden");
+}
 
 function finish(data) {
   stopTimer();
   statusMsg("", false);
-  askBtn.disabled = false;
+  setRequestActive(false);
   render(data);
 }
 
@@ -335,7 +560,7 @@ async function askOnce(question, note, reqId, clarify) {
     finish(data);
   } catch (e) {
     stopTimer();
-    askBtn.disabled = false;
+    setRequestActive(false);
     statusMsg("请求失败: " + e, true);
   }
 }
@@ -346,19 +571,29 @@ async function streamAsk(question, reqId, clarify) {
   const body = { question, clarify: !!clarify, context: lastContext || null };
   const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
   streamAbort = ctrl;
-  let guard = null;
+  let guard = null, softHint = null;
   const armGuard = () => {
     clearTimeout(guard);
-    // 20s 内没有任何进展(正常 1~3s 就有阶段事件) → 回落一次性接口
+    // 与服务端单次 LLM 90s 超时对齐; 只有真正长时间无任何事件才回落。
     guard = setTimeout(() => {
       if (settled || reqId !== requestSeq) return;
       settled = true;
+      clearTimeout(softHint);
       if (streamAbort === ctrl) streamAbort = null;
       if (ctrl) { try { ctrl.abort(); } catch (e) {} }
       askOnce(question, "流式无响应, 已回落到一次性接口 …", reqId, clarify);
-    }, 20000);
+    }, 95000);
+  };
+  const armSoftHint = () => {
+    clearTimeout(softHint);
+    softHint = setTimeout(() => {
+      if (!settled && reqId === requestSeq) {
+        statusMsg("模型正在深度规划或重试，请稍候（可点「停止」取消）…", true);
+      }
+    }, 12000);
   };
   armGuard();
+  armSoftHint();
   let resp = null;
   try {
     resp = await fetch("/api/ask/stream", {
@@ -369,12 +604,14 @@ async function streamAsk(question, reqId, clarify) {
     });
   } catch (e) {
     clearTimeout(guard);
+    clearTimeout(softHint);
     if (reqId !== requestSeq) return;
     if (!settled) { settled = true; streamAbort = null; askOnce(question, "流式不可用, 已回落到一次性接口 …", reqId, clarify); }
     return;
   }
   if (!resp.ok || !resp.body || typeof resp.body.getReader !== "function") {
     clearTimeout(guard);
+    clearTimeout(softHint);
     if (reqId !== requestSeq) return;
     if (!settled) { settled = true; streamAbort = null; askOnce(question, "流式不可用, 已回落到一次性接口 …", reqId, clarify); }
     return;
@@ -398,10 +635,12 @@ async function streamAsk(question, reqId, clarify) {
           try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
           if (ev.type === "stage") {
             markStage(ev.stage, ev.status);
+            armSoftHint();
           } else if (ev.type === "done") {
             if (reqId !== requestSeq) return;
             settled = true;
             clearTimeout(guard);
+            clearTimeout(softHint);
             if (streamAbort === ctrl) streamAbort = null;
             finish(ev.result || {});
             try { await reader.cancel(); } catch (e) {}
@@ -414,6 +653,7 @@ async function streamAsk(question, reqId, clarify) {
     // 网络中断或主动 abort: 交给下方 settled 判断是否回落
   } finally {
     clearTimeout(guard);
+    clearTimeout(softHint);
   }
   if (!settled && reqId === requestSeq) {
     settled = true;
@@ -423,9 +663,12 @@ async function streamAsk(question, reqId, clarify) {
 }
 
 async function ask() {
-  q.placeholder = DEFAULT_PLACEHOLDER;
+  if (askBtn.disabled) return;
+  q.placeholder = defaultPlaceholder;
   const raw = q.value.trim();
   if (!raw) { statusMsg("请先输入问题。", true); return; }
+  clearDetailPanels();
+  result.classList.add("hidden");
   let question = raw, rounds = 0;
   if (pendingClarify) {
     const options = pendingClarify.options || [];
@@ -439,7 +682,7 @@ async function ask() {
   lastRounds = rounds;
   const clarify = clarifyChk.checked && rounds < 3;  // 最多追问 3 轮, 超限按默认假设执行
   const reqId = ++requestSeq;
-  askBtn.disabled = true;
+  setRequestActive(true);
   if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
   lastHadContext = !!lastContext;
   resetSteps();
@@ -467,8 +710,10 @@ function useDefaultContinue() {
   pendingClarify = null;
   lastSubmittedQuestion = question;
   lastRounds = prevRounds;
+  clearDetailPanels();
+  result.classList.add("hidden");
   const reqId = ++requestSeq;
-  askBtn.disabled = true;
+  setRequestActive(true);
   if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
   lastHadContext = !!lastContext;
   resetSteps();
@@ -491,22 +736,32 @@ $("newTopicBtn").addEventListener("click", () => {
   lastSubmittedQuestion = "";
   lastRounds = 0;
   q.value = "";
-  q.placeholder = DEFAULT_PLACEHOLDER;
+  q.placeholder = defaultPlaceholder;
   settled = true;
   if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
   stopTimer();
-  askBtn.disabled = false;
+  setRequestActive(false);
   result.classList.add("hidden");
+  clearDetailPanels();
   $("answerView").innerHTML = "";
   $("metaView").textContent = "";
   $("steps").innerHTML = "";
+  syncContextBar();
   statusMsg("已开启新话题: 下一问不会携带上一轮上下文。", true);
   setTimeout(() => { if (!askBtn.disabled) statusMsg("", false); }, 3000);
   q.focus();
 });
 
 askBtn.addEventListener("click", ask);
-q.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
+$("stopBtn").addEventListener("click", stopRequest);
+$("copySqlBtn").addEventListener("click", copySql);
+q.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) ask();
+  if (e.key === "Escape") { q.value = ""; }
+});
+bindChips();
+syncContextBar();
+loadHealth();
 </script>
 </body>
 </html>

@@ -1490,6 +1490,11 @@ def check_ui():
     bar_svg = srv.make_chart_svg(["等级", "客户数"], [["A", 1], ["B", 2]], intent="对比")
     if "<rect" not in bar_svg or "<polyline" in bar_svg:
         problems.append("对比意图应保持柱状图(负对照)")
+    int_svg = srv.make_chart_svg(["标签", "数值"], [["整数", 151], ["负值", -10]])
+    if "151.00" in int_svg or "151" not in int_svg:
+        problems.append("make_chart_svg 整数未按 151 展示")
+    if "#cf1322" not in int_svg or "<title>" not in int_svg:
+        problems.append("make_chart_svg 负值颜色/悬停标题缺失")
     csv_text = srv.make_csv(["a", "b"], [[1, "x,y"], [2, "q,z"]])
     if (chr(34) + "x,y" + chr(34)) not in csv_text or (chr(34) + "q,z" + chr(34)) not in csv_text:
         problems.append("make_csv 转义失败")
@@ -1516,7 +1521,9 @@ def check_ui():
                "getReader(", "ReadableStream", "newTopicBtn",
                'fetch("/api/ask/stream"', "新话题",
                "clarifyChk", "useDefaultBtn", "pendingClarify",
-               "2025 年哪个月交易金额最高?"):
+               "2025 年哪个月交易金额最高?",
+               "envBar", "entityView", "copySqlBtn", "stopBtn", "ctxBar",
+               "isComposing", "clearDetailPanels"):
         if kw not in html:
             problems.append(f"index.html 缺少交互钩子: {kw}")
     m_dom = DOMAIN_RE.search(html)
