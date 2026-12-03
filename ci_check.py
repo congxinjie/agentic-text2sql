@@ -830,6 +830,17 @@ def check_privacy():
                 agent._validate(sql)
             except ValueError as e:
                 problems.append(f"非通配查询被误伤: {sql} -> {e}")
+        # (3e) 精确 star 归属: 只通配安全表必须放行, 通配受限表必须拦截
+        try:
+            agent._validate("SELECT s.* FROM ads_cust_info_d c JOIN safe_t s ON c.pty_id = s.a")
+        except ValueError as e:
+            problems.append(f"安全表 s.* 被误拦: {e}")
+        try:
+            agent._validate("SELECT c.* FROM ads_cust_info_d c JOIN safe_t s ON c.pty_id = s.a")
+            problems.append("受限表 c.* 未被拦截")
+        except ValueError as e:
+            if "禁止对包含受限字段的表使用 SELECT *" not in str(e):
+                problems.append(f"受限表 c.* 提示语不符: {e}")
         # (4) 结果层: SELECT * 时受限列被掩码
         headers, rows, _ = agent._execute("SELECT * FROM ads_cust_info_d")
         idx = headers.index("sor_pty_id")
@@ -1051,6 +1062,39 @@ def check_sql_ast():
                 problems.append(f"{tag} 未被拦截: {sql}")
             except ValueError:
                 pass
+        # 新增 AST 正/负对照: CTE 内表列、顶层单表裸列、JOIN ON、CAST 类型名
+        for sql, tag in (
+            ("WITH x AS (SELECT id FROM nonexistent_table) SELECT * FROM x", "CTE 内错表"),
+            ("WITH x AS (SELECT bad_col FROM t1) SELECT id FROM x", "CTE 内错列"),
+            ("SELECT bad_col FROM t1", "顶层单表裸列错列"),
+        ):
+            try:
+                agent2._ast_check(sql)
+                problems.append(f"{tag} 未被拦截: {sql}")
+            except ValueError:
+                pass
+        try:
+            agent2._ast_check("WITH x AS (SELECT v AS z FROM t1) "
+                              "SELECT z FROM t1 JOIN x ON t1.id = x.z")
+        except ValueError as e:
+            problems.append(f"CTE 输出列被误杀: {e}")
+        try:
+            agent._ast_check("SELECT a.cust_id FROM customers a JOIN orders b "
+                             "ON a.bad_col = b.cust_id")
+            problems.append("JOIN ON 错列未被拦截")
+        except ValueError:
+            pass
+        try:
+            agent2._ast_check("SELECT CAST(v AS REAL) AS r FROM t1 "
+                              "WHERE id IN (SELECT id FROM t1)")
+        except ValueError as e:
+            problems.append(f"CAST 类型名被误杀: {e}")
+        _clean = mod.strip_comments("SELECT 'a--b', 'c/*d*/e' -- comment\n FROM t1")
+        if "'a--b'" not in _clean or "'c/*d*/e'" not in _clean:
+            problems.append(f"strip_comments 误伤字符串字面量: {_clean!r}")
+        if "comment" in _clean:
+            problems.append(f"strip_comments 未剥离尾部行注释: {_clean!r}")
+
         orig_chat = mod.llm_chat
         mod.llm_chat = lambda *a, **k: "SELECT id FROM nonexistent_table"
         try:

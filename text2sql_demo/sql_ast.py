@@ -13,6 +13,10 @@ KEYWORDS = {
     "IN", "IS", "NULL", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "OVER",
     "PARTITION", "ASC", "DESC", "DELETE", "UPDATE", "INSERT", "REPLACE", "VALUES", "CREATE",
     "DROP", "ALTER", "PRAGMA", "ATTACH", "DETACH", "INTERSECT", "EXCEPT", "CAST", "TRUE", "FALSE",
+    # CAST 类型名与窗口边界关键字: 不作为列引用, 避免被误判为裸列名。
+    "INTEGER", "INT", "REAL", "TEXT", "NUMERIC", "BLOB", "VARCHAR", "FLOAT", "DOUBLE",
+    "DECIMAL", "BOOLEAN", "DATE", "DATETIME", "TIMESTAMP", "ROWS", "RANGE", "PRECEDING",
+    "FOLLOWING", "UNBOUNDED", "CURRENT", "ROW", "NULLS", "FIRST", "LAST", "FILTER", "WINDOW",
 }
 
 
@@ -101,6 +105,8 @@ class SelectItem:
     text: str = ""
     alias: str = ""
     star: bool = False
+    # 裸 * 为空串; t.* / db.t.* 记录星号前的限定词(用于精确 star_tables)。
+    star_qualifier: str = ""
     refs: list = field(default_factory=list)
 
 
@@ -113,6 +119,8 @@ class Statement:
     items: list = field(default_factory=list)
     refs: list = field(default_factory=list)
     limit: object = None
+    # 当前层 FROM 是否引用了 CTE 名; 用于避免把 CTE 输出列错误归到唯一真实表。
+    uses_cte: bool = False
     # 该语句(含 CTE 体/嵌套子查询)里被 SELECT * / t.* 通配覆盖的真实表(去重保序)。
     # 供上层做"受限表禁止 SELECT *"校验; 不影响 table_names/column_refs 的返回。
     star_tables: list = field(default_factory=list)
@@ -167,6 +175,7 @@ def parse_statement(sql, _inherited_ctes=None):
     stmt = Statement()
     # 嵌套子查询可引用外层 CTE 名: 继承进来的名字只用于"不当成真实表", 不写回外层 Statement。
     stmt.ctes = list(_inherited_ctes or [])
+    cte_tables, cte_refs = [], []
     i = 0
     if _at(toks, i, "EXPLAIN"):
         i += 1
@@ -191,6 +200,13 @@ def parse_statement(sql, _inherited_ctes=None):
             sub = parse_statement(toks[i + 2:j], list(stmt.ctes))
             if sub.kind != "select":
                 raise SqlParseError("CTE 体内不是只读 SELECT")
+            # CTE 体内的单表列引用先落到真实表, 外层合并后才能做真实列校验。
+            _qualify_single_table(sub)
+            cte_names = {c.lower() for c in stmt.ctes}
+            for x in sub.tables:
+                if x.lower() not in cte_names and x not in cte_tables:
+                    cte_tables.append(x)
+            cte_refs.extend(sub.refs)
             # CTE 体内的 SELECT * 也要上报给外层: 受限表禁止通配投影。
             for x in sub.star_tables:
                 if x not in stmt.star_tables:
@@ -206,6 +222,11 @@ def parse_statement(sql, _inherited_ctes=None):
     if t.kind == "keyword" and t.up in ("SELECT", "VALUES"):
         stmt.kind, stmt.read_only = "select", True
         _parse_select(toks[i:], stmt)
+        # CTE 体的表/列引用属于整条语句: 外层 _parse_select 不能把它们覆盖丢弃。
+        for x in cte_tables:
+            if x not in stmt.tables:
+                stmt.tables.append(x)
+        stmt.refs = _dedup(stmt.refs + cte_refs)
     elif t.kind == "keyword" and t.up in ("DELETE", "UPDATE", "INSERT", "REPLACE"):
         stmt.kind = "write"
     else:
@@ -247,6 +268,7 @@ def _parse_select(toks, stmt):
     branches = _split_setops(toks)
     if len(branches) == 1:
         _parse_branch(branches[0], stmt)
+        _qualify_single_table(stmt)
         return
     tables, refs, first_items, limit, stars = [], [], None, None, []
     for br in branches:
@@ -294,6 +316,7 @@ def _parse_branch(toks, stmt):
         stmt.items = list(sub.items)
         stmt.refs = list(sub.refs)
         stmt.limit = sub.limit
+        stmt.uses_cte = sub.uses_cte
         stmt.star_tables = list(sub.star_tables)
     else:
         raise SqlParseError("集合操作分支不是只读 SELECT/VALUES: " + t.text)
@@ -304,18 +327,26 @@ def _parse_select_branch(toks, stmt):
     head = cl.pop("SELECT", [])
     if head and head[0].kind == "keyword" and head[0].up in ("DISTINCT", "ALL"):
         head = head[1:]
-    tables, alias, from_refs, from_stars = _from(cl.get("FROM", []), stmt.ctes)
+    tables, alias, from_refs, from_stars, uses_cte = _from(cl.get("FROM", []), stmt.ctes)
     stmt.tables = tables
+    stmt.uses_cte = uses_cte
     items = _items(head, alias, stmt.ctes)
     stmt.items = items
     # SELECT * / t.* 只覆盖本层 FROM 作用域的表; 更深层由子查询自己汇报后并入。
     for t in from_stars:
         if t not in stmt.star_tables:
             stmt.star_tables.append(t)
-    if any(it.star for it in items):
-        for t in tables:
-            if t not in stmt.star_tables:
-                stmt.star_tables.append(t)
+    for it in items:
+        if not it.star:
+            continue
+        if it.star_qualifier:
+            target = alias.get(it.star_qualifier.lower(), it.star_qualifier)
+            if target and target not in stmt.star_tables:
+                stmt.star_tables.append(target)
+        else:
+            for t in tables:
+                if t not in stmt.star_tables:
+                    stmt.star_tables.append(t)
     refs = list(from_refs)
     for it in items:
         refs.extend(it.refs)
@@ -346,7 +377,7 @@ def _qualify_single_table(stmt):
     多表时保持 (None, 列) 原样(不猜归属); 只引用 CTE 时没有真实表可落;
     输出列别名(GROUP/ORDER/HAVING 可引用)不参与列校验。
     """
-    if len(stmt.tables) != 1 or stmt.ctes:
+    if len(stmt.tables) != 1 or stmt.uses_cte:
         return
     tname = stmt.tables[0]
     aliases = {it.alias.lower() for it in stmt.items if it.alias}
@@ -409,6 +440,9 @@ def _item(seg, alias, ctes):
     star = ((len(seg) == 1 and seg[0].text == "*")
             or (len(seg) >= 3 and len(seg) % 2 == 1 and seg[-1].text == "*"
                 and all(seg[i].text == "." for i in range(1, len(seg), 2))))
+    star_qualifier = ""
+    if star and len(seg) >= 3:
+        star_qualifier = seg[-3].text
     name = ""
     k = len(seg) - 1
     if k >= 0 and seg[k].kind == "ident":
@@ -418,7 +452,8 @@ def _item(seg, alias, ctes):
         elif k >= 1 and seg[k - 1].text != ".":
             name = seg[k].text
             seg = seg[:k]
-    return SelectItem(text=text, alias=name, star=star, refs=_refs(seg, alias, ctes))
+    return SelectItem(text=text, alias=name, star=star, star_qualifier=star_qualifier,
+                      refs=_refs(seg, alias, ctes))
 
 
 def _dedup(refs):
@@ -433,10 +468,29 @@ def _dedup(refs):
 
 def _from(toks, ctes):
     tables, alias, refs, stars = [], {}, [], []
+    on_segments = []
+    cur_on = None
+    uses_cte = False
     cset = {c.lower() for c in ctes}
+    join_boundary = ("JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL")
     expect, just_table, derived, i = True, False, False, 0
     while i < len(toks):
         t = toks[i]
+        if t.kind == "keyword" and t.up == "ON":
+            if cur_on is not None:
+                on_segments.append(cur_on)
+            cur_on = []
+            just_table, derived = False, False
+            i += 1
+            continue
+        if cur_on is not None:
+            if (t.kind == "keyword" and t.up in join_boundary) or t.text == ",":
+                on_segments.append(cur_on)
+                cur_on = None
+            else:
+                cur_on.append(t)
+                i += 1
+                continue
         if t.text == "(":
             j = _match_paren(toks, i)
             nxt = toks[i + 1] if i + 1 < len(toks) else None
@@ -480,6 +534,8 @@ def _from(toks, ctes):
             name = t.text
             if name.lower() not in cset:
                 tables.append(name)
+            else:
+                uses_cte = True
             expect, just_table, derived = False, True, False
             i += 1
             continue
@@ -491,7 +547,21 @@ def _from(toks, ctes):
             continue
         just_table, derived = False, False
         i += 1
-    return tables, alias, refs, stars
+    if cur_on is not None:
+        on_segments.append(cur_on)
+
+    # ON 条件在别名表全部建立后再解析, 避免先引用后定义导致列归属丢失。
+    for seg in on_segments:
+        refs.extend(_refs(seg, alias, ctes))
+        sub_tables, sub_refs, sub_stars = _collect_subqueries(seg, ctes)
+        for x in sub_tables:
+            if x.lower() not in cset and x not in tables:
+                tables.append(x)
+        refs.extend(sub_refs)
+        for x in sub_stars:
+            if x not in stars:
+                stars.append(x)
+    return tables, alias, refs, stars, uses_cte
 
 
 def _refs(toks, alias, ctes):

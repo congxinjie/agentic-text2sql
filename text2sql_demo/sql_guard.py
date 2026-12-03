@@ -24,58 +24,93 @@ def build_schema(db_path: str, sample_rows: int = 0,
     sensitive = {str(c).strip().lower() for c in (sensitive_columns or []) if str(c).strip()}
     want = {str(t).strip().lower() for t in (tables or []) if str(t).strip()} or None
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    parts = []
-    objects = conn.execute(
-        "SELECT type, name, sql FROM sqlite_master "
-        "WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
-    ).fetchall()
-    sample_n = max(0, int(sample_rows))
-    for ttype, name, ddl in objects:
-        if want is not None and str(name).lower() not in want:
-            continue
-        if ddl:
-            parts.append(f"-- {ttype}: {name}\n{ddl};")
-        if sample_n <= 0:  # 关闭样例数据出境
-            continue
-        try:
-            quoted_name = name.replace('"', '""')
-            sample_cur = conn.execute(f'SELECT * FROM "{quoted_name}" LIMIT {sample_n}')
-            rows = sample_cur.fetchall()
-            col_names = [d[0] for d in (sample_cur.description or ())]
-            for r in rows:
-                vals = []
-                for col, v in zip(col_names, r):
-                    if col.lower() in sensitive:
-                        vals.append(repr(sensitive_mask))  # 受限字段: 样例值不外发
-                    elif v is None:
-                        vals.append("NULL")
-                    else:
-                        vals.append(repr(str(v)[:24]))
-                parts.append(f"-- 样例: ({', '.join(vals)})")
-        except sqlite3.Error:
-            pass
-    conn.close()
-    return "\n\n".join(parts)
-
+    try:
+        parts = []
+        objects = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master "
+            "WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        sample_n = max(0, int(sample_rows))
+        for ttype, name, ddl in objects:
+            if want is not None and str(name).lower() not in want:
+                continue
+            if ddl:
+                parts.append(f"-- {ttype}: {name}\n{ddl};")
+            if sample_n <= 0:  # 关闭样例数据出境
+                continue
+            try:
+                quoted_name = name.replace('"', '""')
+                sample_cur = conn.execute(f'SELECT * FROM "{quoted_name}" LIMIT {sample_n}')
+                rows = sample_cur.fetchall()
+                col_names = [d[0] for d in (sample_cur.description or ())]
+                for r in rows:
+                    vals = []
+                    for col, v in zip(col_names, r):
+                        if col.lower() in sensitive:
+                            vals.append(repr(sensitive_mask))  # 受限字段: 样例值不外发
+                        elif v is None:
+                            vals.append("NULL")
+                        else:
+                            vals.append(repr(str(v)[:24]))
+                    parts.append(f"-- 样例: ({', '.join(vals)})")
+            except sqlite3.Error:
+                pass
+        return "\n\n".join(parts)
+    finally:
+        conn.close()
 
 def get_table_meta(db_path: str) -> dict:
     """返回 {表名: [列名, ...]} 用于程序化字段校验。"""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    tables = [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
-    meta = {}
-    for t in tables:
-        quoted = t.replace('"', '""')
-        meta[t] = [r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")')]
-    conn.close()
-    return meta
-
+    try:
+        tables = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        meta = {}
+        for t in tables:
+            quoted = t.replace('"', '""')
+            meta[t] = [r[1] for r in conn.execute(f'PRAGMA table_info("{quoted}")')]
+        return meta
+    finally:
+        conn.close()
 
 def strip_comments(sql: str) -> str:
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    sql = re.sub(r"--[^\n]*", " ", sql)
-    return sql
-
+    """剥离字符串字面量之外的 -- 行注释与 /* ... */ 块注释(保留换行)。"""
+    out, i, n, in_str = [], 0, len(sql), False
+    while i < n:
+        c = sql[i]
+        if in_str:
+            out.append(c)
+            if c == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
+                in_str = False
+            i += 1
+            continue
+        if c == "'":
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "-" and i + 1 < n and sql[i + 1] == "-":
+            out.append(" ")
+            i += 2
+            while i < n and sql[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                if sql[i] in "\r\n":
+                    out.append(sql[i])
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 def split_statements(sql: str) -> list[str]:
     """按分号切分语句, 忽略单引号字符串字面量内的分号(含 '' 转义)。"""
