@@ -455,6 +455,7 @@ $("newTopicBtn").addEventListener("click", () => {
   pendingClarify = null;
   lastSubmittedQuestion = "";
   lastRounds = 0;
+  q.value = "";
   settled = true;
   if (streamAbort) { try { streamAbort.abort(); } catch (e) {} streamAbort = null; }
   stopTimer();
